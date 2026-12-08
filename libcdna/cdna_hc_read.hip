@@ -12,10 +12,9 @@
  *
  * mtp_enter: x[r, s] = bf16(fc_h @ grouped_norm(h)[r, s] + fc_e @ norm(e)[r]) for each stream s.
  *
- * The two mixing matrices and the two fc matrices are E4M3 codes with an f32 scale per (row, 64 or
- * 128 of K), stored in the joined form the lm head uses; their products go through the head's GEMM
- * (cdna_joined_gemm: the skinny dot2 kernel at M <= 8, the MFMA tiles above), in f32. Rows are
- * processed 256 at a time so the scratch stays at ~12 MiB.
+ * The mixing matrices may be BF16 or scaled E4M3. The scaled matrices use the lm-head's joined
+ * layout and GEMM. Both paths keep the products in f32 until the gating operations round them.
+ * Rows are processed 256 at a time to bound scratch use.
  */
 
 #include <hip/hip_runtime.h>
@@ -35,6 +34,38 @@ namespace {
 
 constexpr int kChunkRows = 256;
 constexpr int kMaxHc     = 8;
+
+__global__ void hc_gemm_bf16_kernel(const uint16_t* a, const uint16_t* w, float* y,
+                                    int m, int n, int k, int64_t w_ld)
+{
+    const int lane = threadIdx.x & 63;
+    const int row = blockIdx.y * 16;
+    const int ar = row + (lane & 15);
+    const int col = blockIdx.x * 64 + (threadIdx.x / kWave) * 16 + (lane & 15);
+    const int part = lane >> 4;
+    v4float acc{};
+    for (int base = 0; base < k; base += 8) {
+        const int j = base + 2 * part;
+        v2short af{}, wf{};
+        if (ar < m) __builtin_memcpy(&af, a + (int64_t)ar * k + j, sizeof(af));
+        if (col < n) __builtin_memcpy(&wf, w + col * w_ld + j, sizeof(wf));
+        acc = mfma_bf16(af, wf, acc);
+    }
+    if (col < n) {
+        for (int i = 0; i < 4; ++i) {
+            const int dst = row + 4 * part + i;
+            if (dst < m) y[(int64_t)dst * n + col] = acc[i];
+        }
+    }
+}
+
+int hc_gemm(const uint16_t* a, const RadTensor& w, float* y, int m, int n, int k, RadStream s)
+{
+    if (w.dtype != RAD_BF16) return cdna_joined_gemm(a, k, w.data, y, n, m, n, k, 1, s);
+    CDNA_KLAUNCH(hc_gemm_bf16_kernel, dim3((n + 63) / 64, (m + 15) / 16), dim3(256),
+                 (hipStream_t)s, a, static_cast<const uint16_t*>(w.data), y, m, n, k, w.stride[0]);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
 
 __device__ __forceinline__ uint16_t to_bf16(float f)
 {
@@ -520,9 +551,9 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
     live(injw); live(inj); live(q); live(sc); live(rq); live(rs);
     if (!h || !w || !down || !up || !x || !h->data || !w->data || !down->data || !up->data || !x->data)
         return CDNA_NO(RAD_E_INVAL);
+    const auto mix_dtype = [](uint32_t dt) { return dt == RAD_BF16 || dt == RAD_F8E4M3 || dt == RAD_I8; };
     if (h->dtype != RAD_BF16 || (w->dtype != RAD_BF16 && w->dtype != RAD_F32) || x->dtype != RAD_BF16 ||
-        (down->dtype != RAD_F8E4M3 && down->dtype != RAD_I8) ||
-        (up->dtype != RAD_F8E4M3 && up->dtype != RAD_I8) ||
+        !mix_dtype(down->dtype) || !mix_dtype(up->dtype) ||
         (injw && injw->dtype != RAD_BF16) || (inj && inj->dtype != RAD_BF16))
         return CDNA_NO(RAD_E_DTYPE);
     if (injw && !inj) return CDNA_NO(RAD_E_SHAPE);
@@ -536,6 +567,11 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
     if (n <= 0 || hc < 2 || hc > kMaxHc || lr <= 0 || lr % 32 || (hc * n) % 32)
         return CDNA_NO(RAD_E_SHAPE);
     const long long hn = hc * n;
+    const auto matrix_fits = [](const RadTensor& t, int64_t n, int64_t k) {
+        return t.dtype != RAD_BF16 || (t.rank == 2 && t.shape[0] >= n && t.shape[1] >= k &&
+                                      t.stride[0] >= k && t.stride[1] == 1);
+    };
+    if (!matrix_fits(*down, lr, hn) || !matrix_fits(*up, hn, lr)) return CDNA_NO(RAD_E_SHAPE);
     long long rows = 0, xr = 0;
     const long long hrow = cdna_rows_pitch(h, hn, &rows);
     const long long xrow = cdna_rows_pitch(x, n, &xr);
@@ -598,12 +634,12 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                      injw ? (const uint16_t*)injw->data : nullptr, injw_ld, Nb,
                      inj ? (uint16_t*)inj->data + r0 * inj_ld : nullptr, inj_ld, (int)n, (int)hc,
                      eps, wadd);
-        int e = cdna_joined_gemm(Nb, hn, down->data, Db, lr, rc, (int)lr, (int)hn, 1, s);
+        int e = hc_gemm(Nb, *down, Db, rc, (int)lr, (int)hn, s);
         if (e != RAD_OK) return CDNA_NO(e);
         const int tot = rc * (int)lr;
         CDNA_KLAUNCH(hc_silu_kernel, dim3((unsigned)((tot + 255) / 256)), dim3(256), st, Db, db, tot,
                      1.0f / (float)hc);
-        e = cdna_joined_gemm(db, lr, up->data, Gb, hn, rc, (int)hn, (int)lr, 1, s);
+        e = hc_gemm(db, *up, Gb, rc, (int)hn, (int)lr, s);
         if (e != RAD_OK) return CDNA_NO(e);
         CDNA_KLAUNCH(hc_mix_kernel, dim3((unsigned)((n + 255) / 256), (unsigned)rc), dim3(256), st,
                      Gb, Nb, (uint16_t*)x->data + r0 * xrow, xrow, (int)n, (int)hc);

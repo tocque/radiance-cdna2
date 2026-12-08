@@ -1,9 +1,8 @@
-/* cdna_common.h -- device primitives for AMD CDNA1 (gfx908, Instinct MI100, Wave64).
+/* cdna_common.h -- device primitives for AMD CDNA1 and CDNA2 (gfx908/gfx90a, Wave64).
  *
  * All kernels in libcdna execute at wavefront size 64.
- *   - Within-row lane exchanges (mask < 16) use DPP row_xmask (0x160 | mask).
- *   - Cross-row lane exchanges (mask 16 or 32) use ds_bpermute.
- *   - Matrix core operations use CDNA1's native 16x16x16 f16/i8 and 16x16x8 bf16 MFMA instructions.
+ *   - Lane exchanges use GFX9 DPP and LDS permutes.
+ *   - Matrix core operations use the shared 16x16x16 f16/i8 and 16x16x8 bf16 MFMA instructions.
  *   - Dot helpers use v_dot2_f32_f16 and v_dot4_i32_i8.
  */
 #ifndef CDNA_COMMON_H
@@ -15,7 +14,7 @@
 
 #if defined(__HIP_DEVICE_COMPILE__)
 #  if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 64
-#    error "libcdna must be compiled in wave64 mode (CDNA / gfx908)"
+#    error "libcdna must be compiled in wave64 mode"
 #  endif
 #endif
 

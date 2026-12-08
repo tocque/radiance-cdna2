@@ -353,7 +353,7 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
   add_subdirectory(libv20)
 endif()
-# libcdna: the AMD CDNA (gfx908, Instinct MI100) Wave64 kernel library.
+# libcdna: the AMD CDNA1 (gfx908) and CDNA2 (gfx90a) Wave64 kernel library.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
   add_subdirectory(libcdna)
 endif()

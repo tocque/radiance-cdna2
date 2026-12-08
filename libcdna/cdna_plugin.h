@@ -12,6 +12,13 @@
 extern "C" {
 #endif
 
+int cdna_collective_init(const RadParam*, int, int, int, void**);
+int cdna_collective_host_init(const RadParam*, int, int, int, void**);
+void cdna_collective_fini(void*);
+int cdna_rad_all_reduce(const RadArgs*, RadStream);
+int cdna_rad_all_gather(const RadArgs*, RadStream);
+int cdna_rad_moe_gemm_bf16(const RadArgs*, RadStream);
+
 enum {
     CDNA_PRIO_ONLY            = 10,
     CDNA_PRIO_ATTN_PREFILL    = 10,

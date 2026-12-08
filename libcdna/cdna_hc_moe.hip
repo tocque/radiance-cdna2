@@ -215,6 +215,54 @@ moe_gather_kernel(const uint16_t* __restrict__ ye, long long ye_ld, const void* 
     Y[(long long)t * y_ld + c] = out;
 }
 
+/* One MFMA tile starts every 16 rows within an expert's run. We read the
+ * offsets on the GPU, so empty experts never touch their weight pointers. */
+__global__ void moe_gemm_bf16_kernel(const uint16_t* a, const void* weights,
+                                     const int32_t* sorted, const int32_t* offsets,
+                                     uint16_t* y, int slots, int n, int k, int experts,
+                                     int top_k, bool sorted_input, int64_t a_rows,
+                                     int64_t a_ld, int64_t w_step, int64_t w_ld, int64_t y_ld)
+{
+    const int tile = blockIdx.y;
+    const int lane = threadIdx.x & (kWave - 1);
+    const int col = blockIdx.x * 64 + (threadIdx.x / kWave) * 16 + (lane & 15);
+    const int live = offsets[experts];
+    if (tile >= live) {
+        if (col < n && lane < 16) y[(int64_t)tile * y_ld + col] = 0;
+        return;
+    }
+
+    int expert = 0, end = experts;
+    while (end - expert > 1) {
+        const int mid = (expert + end) / 2;
+        if (offsets[mid] <= tile) expert = mid;
+        else end = mid;
+    }
+    if ((tile - offsets[expert]) % 16 != 0) return;
+    const int limit = min(min(tile + 16, offsets[expert + 1]), slots);
+    const auto* w = w_step ? static_cast<const uint16_t*>(weights) + expert * w_step
+                           : static_cast<const uint16_t* const*>(weights)[expert];
+
+    const int slot = tile + (lane & 15);
+    const int token = slot < limit ? sorted[slot] : -1;
+    const int64_t row = sorted_input ? slot : (token < 0 ? -1 : token / top_k);
+    const bool active = row >= 0 && row < a_rows && slot < limit;
+    v4float acc{};
+    for (int base = 0; base < k; base += 8) {
+        const int j = base + 2 * (lane >> 4);
+        v2short af{}, wf{};
+        if (active) __builtin_memcpy(&af, a + row * a_ld + j, sizeof(af));
+        if (col < n && w) __builtin_memcpy(&wf, w + col * w_ld + j, sizeof(wf));
+        acc = mfma_bf16(af, wf, acc);
+    }
+    if (col < n) {
+        for (int i = 0; i < 4; ++i) {
+            const int dst = tile + 4 * (lane >> 4) + i;
+            if (dst < limit) y[(int64_t)dst * y_ld + col] = f32_to_bf16(acc[i]);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ qsa_score
  *
  * A tile is 32 query rows by 64 blocks, 256 threads: a thread takes 2 rows and 4 blocks (16
@@ -639,6 +687,49 @@ extern "C" int cdna_rad_moe_gather(const RadArgs* a, RadStream s)
                      ew->data, inv, sh ? (const uint16_t*)sh->data : nullptr, sh_ld,
                      sg ? (const uint16_t*)sg->data : nullptr, sg_ld, sig ? 1 : 0,
                      (uint16_t*)Y->data, y_ld, (int)n, (int)k);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
+{
+    const RadTensor* x = cdna_opt(a, 0);
+    const RadTensor* w = cdna_opt(a, 1);
+    const RadTensor* sorted = cdna_opt(a, 2);
+    const RadTensor* offsets = cdna_opt(a, 3);
+    const RadTensor* y = cdna_opt(a, 4);
+    if (!x || !w || !sorted || !offsets || !y) return CDNA_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || y->dtype != RAD_BF16 ||
+        sorted->dtype != RAD_I32 || offsets->dtype != RAD_I32) return CDNA_NO(RAD_E_DTYPE);
+
+    const auto n = cdna_geti_or(a, "N", 0);
+    const auto k = cdna_geti_or(a, "K", 0);
+    const auto experts = cdna_geti_or(a, "n_expert", 0);
+    const auto top_k = cdna_geti_or(a, "top_k", 0);
+    const char* order = cdna_gets(a, "a_order");
+    const bool sorted_input = order && std::strcmp(order, "sorted") == 0;
+    if (order && !sorted_input && std::strcmp(order, "token") != 0)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (n <= 0 || k <= 0 || k % 8 || experts <= 0 || top_k <= 0 ||
+        w->rank != 3 || w->shape[0] < experts || w->shape[1] < n || w->shape[2] < k)
+        return CDNA_NO(RAD_E_SHAPE);
+    if (w->stride[2] != 1 || w->stride[1] < k || w->stride[0] < 0 ||
+        !cdna_contig(sorted) || !cdna_contig(offsets)) return CDNA_NO(RAD_E_STRIDE);
+
+    long long rows = 0, slots = 0;
+    const auto a_ld = cdna_rows_pitch(x, k, &rows);
+    const auto y_ld = cdna_rows_pitch(y, n, &slots);
+    if (a_ld < k || y_ld < n) return CDNA_NO(RAD_E_STRIDE);
+    if (slots <= 0 || slots > INT32_MAX || n > INT32_MAX || k > INT32_MAX ||
+        experts > INT32_MAX || top_k > INT32_MAX ||
+        rows < (sorted_input ? slots : (slots + top_k - 1) / top_k) ||
+        cdna_numel(sorted) < slots || cdna_numel(offsets) < experts + 1)
+        return CDNA_NO(RAD_E_SHAPE);
+
+    CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(256), (hipStream_t)s,
+                 static_cast<const uint16_t*>(x->data), w->data,
+                 static_cast<const int32_t*>(sorted->data), static_cast<const int32_t*>(offsets->data),
+                 static_cast<uint16_t*>(y->data), (int)slots, (int)n, (int)k, (int)experts,
+                 (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 

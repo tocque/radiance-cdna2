@@ -1,5 +1,4 @@
-# libcdna serves AMD CDNA1 (gfx908, Instinct MI100) Wave64 GPUs. Only gfx908: gfx906 (MI50/60)
-# lacks the MFMA instructions, and gfx90a (MI200) has a different MFMA set nobody has tested here.
+# libcdna serves AMD CDNA1 (gfx908, Instinct MI100) and CDNA2 (gfx90a, Instinct MI200).
 # Hardware-neutral GPU ops are served by libgeneric (rad_plugin_uses_generic() -> 1).
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
@@ -8,10 +7,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(CDNA_GPU_TARGETS "^gfx908")
+rad_plugin_gpu_targets(CDNA_GPU_TARGETS "^gfx(908|90a)(:|$)")
 if(NOT CDNA_GPU_TARGETS)
   message(STATUS
-    "libcdna: AMD CDNA1 (gfx908) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libcdna: requires gfx908 or gfx90a, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
@@ -35,6 +34,7 @@ set(CDNA_UNITS
   "cdna_hc_moe|"
   "cdna_hc_read|"
   "cdna_moe_w4nl|"
+  "cdna_collectives|"
 )
 
 set(CDNA_SRC "")
@@ -67,6 +67,12 @@ target_include_directories(libcdna PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel
 
 string(REPLACE ";" " " CDNA_BUILD_TARGET "${CDNA_GPU_TARGETS}")
 target_compile_definitions(libcdna PRIVATE CDNA_BUILD_TARGET="${CDNA_BUILD_TARGET}")
+foreach(target IN LISTS CDNA_GPU_TARGETS)
+  if(target MATCHES "^gfx(908|90a)(:|$)")
+    string(TOUPPER "${CMAKE_MATCH_1}" cdna_arch)
+    target_compile_definitions(libcdna PRIVATE CDNA_HAS_GFX${cdna_arch}=1)
+  endif()
+endforeach()
 
 add_executable(cdna_selftest ${CMAKE_CURRENT_SOURCE_DIR}/cdna_selftest.cpp)
 target_link_libraries(cdna_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})

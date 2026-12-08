@@ -102,6 +102,8 @@ static void check_table()
         } else {
             for (int c = 0; c < k->n_constraints; ++c) {
                 const RadConstraint& x = k->constraints[c];
+                if (x.key && std::strncmp(x.key, RAD_DEVICE_FACT_PREFIX,
+                                          sizeof(RAD_DEVICE_FACT_PREFIX) - 1) == 0) continue;
                 const RadParamSpec* p  = find_param(s, x.key);
                 if (!p) {
                     fail("row '%s' constrains '%s', not a parameter of '%s'", k->name,

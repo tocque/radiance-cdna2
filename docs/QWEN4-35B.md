@@ -4,6 +4,43 @@ The BF16 [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c
 
 Qwen’s Python encoder distinguishes literal user text from protocol markers. For example, asking it to quote `<|im_start|>` yields different input IDs from tokenizing the rendered Jinja string. The official compatibility tokenizer and Python encoder produced identical IDs on 143 ordinary raw strings and 64 sampled chat documents in a CPU check. See [Qwen’s tokenizer compatibility notes](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c06f0c19d9411aba77f8d5948f69ae825c7161cb/README-tokenizer.md#compatibility).
 
+## BF16 text serving on CDNA2
+
+Build `libcdna` for `gfx90a` and export the BF16 checkpoint to a `.rad` container. The export joins
+the checkpoint's n-gram shards into the contiguous table Radiance can keep in host memory.
+
+```sh
+cmake -S . -B build-cdna -G Ninja -DRAD_GPU_TARGETS=gfx90a -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cdna --target radiance rad-convert libcdna libgeneric libavx libref libquant qwen4exp_fp8
+export RADIANCE_HOME="$PWD/build-cdna/radiance_home"
+build-cdna/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 0 \
+    --max-ctx 2048 --max-tok 128 --kernels libcdna:libavx:libref \
+    -o "$PWD/qwen4-35b-a3b-bf16.rad"
+```
+
+Use this configuration for a text smoke test with two visible `gfx90a` devices. For TP4, expose
+four and change `tp` to `4`. The exact wire preserves BF16 payloads. With `ngram-placement` left
+at `auto`, Radiance tries VRAM, pinned host RAM, and a host gather from the file in that order.
+
+```yaml
+server:
+  kernels: libcdna:libavx:libref
+models:
+  qwen4:
+    model: ./qwen4-35b-a3b-bf16.rad
+    tp: 2
+    tp-wire: exact
+    kv-cache-dtype: bf16
+    max-model-len: 2048
+    max-num-seqs: 1
+    max-num-batched-tokens: 128
+    num-speculative-tokens: 0
+```
+
+Start the server with `build-cdna/bin/radiance --config radiance.yaml`.
+
+## RDNA4 conversion and calibration
+
 From a Radiance build with libr4d and libquant, export the BF16 reference with the native MTP block:
 
 ```sh
