@@ -3,6 +3,7 @@
 #define CDNA2_SMALL_BF16_H
 
 #include "cdna2_mfma.h"
+#include "cdna2_variants.h"
 #include "cdna_launch.h"
 #include <type_traits>
 
@@ -18,21 +19,20 @@ __device__ __forceinline__ Cdna2Output<YF32> cdna2_bf16_output(float v)
     else return f32_to_bf16(v);
 }
 
-/* Each half wave loads one contiguous weight row in 16-byte vectors and shares
+/* Each lane group loads one contiguous weight row in 16-byte vectors and shares
  * the load across up to four activations. No LDS or workgroup barriers. */
-template <int MT, bool YF32, bool NT>
+template <int LANES, int MT, bool YF32, bool NT>
 __global__ void cdna2_gemv_bf16_kernel(const uint16_t* __restrict__ a,
                                      const uint16_t* __restrict__ w,
                                      Cdna2Output<YF32>* __restrict__ y,
                                      int m, int n, int k, int64_t lda, int64_t ldy)
 {
-    constexpr int lanes = 32;
-    const int col = blockIdx.x * (blockDim.x / lanes) + threadIdx.x / lanes;
+    const int col = blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
     if (col >= n) return;
-    const int lane = threadIdx.x % lanes;
+    const int lane = threadIdx.x % LANES;
     const uint16_t* weight = w + (int64_t)col * k;
     float acc[MT][4]{};
-    for (int j = lane * 8; j < k; j += lanes * 8) {
+    for (int j = lane * 8; j < k; j += LANES * 8) {
         uint4 ww;
         if constexpr (NT) {
             using U32x4 = uint32_t [[clang::ext_vector_type(4)]];
@@ -62,7 +62,7 @@ __global__ void cdna2_gemv_bf16_kernel(const uint16_t* __restrict__ a,
 #pragma unroll
     for (int row = 0; row < MT; ++row) {
         if (row >= m) break;
-        const float sum = cdna_xor_sum<lanes>((acc[row][0] + acc[row][1]) +
+        const float sum = cdna_xor_sum<LANES>((acc[row][0] + acc[row][1]) +
                                              (acc[row][2] + acc[row][3]));
         if (lane == 0) y[row * ldy + col] = cdna2_bf16_output<YF32>(sum);
     }
@@ -109,17 +109,24 @@ void cdna2_small_bf16(const uint16_t* a, const uint16_t* w, void* y,
                      stream, a, w, out, m, n, k, lda, ldy);
         return;
     }
-    const auto run = [&](auto rows, auto non_temporal) {
-        CDNA_KLAUNCH(CDNA_KNAME((cdna2_gemv_bf16_kernel<decltype(rows)::value, YF32, decltype(non_temporal)::value>)),
-                     dim3((n + 3) / 4), dim3(128), stream, a, w, out, m, n, k, lda, ldy);
+    const auto run = [&](auto lanes, auto rows, auto non_temporal) {
+        constexpr int cols_per_block = 128 / decltype(lanes)::value;
+        CDNA_KLAUNCH(CDNA_KNAME((cdna2_gemv_bf16_kernel<decltype(lanes)::value, decltype(rows)::value,
+                                                     YF32, decltype(non_temporal)::value>)),
+                     dim3((n + cols_per_block - 1) / cols_per_block), dim3(128),
+                     stream, a, w, out, m, n, k, lda, ldy);
     };
-    const auto dispatch = [&](auto non_temporal) {
-        if (m == 1) run(std::integral_constant<int, 1>{}, non_temporal);
-        else if (m == 2) run(std::integral_constant<int, 2>{}, non_temporal);
-        else run(std::integral_constant<int, 4>{}, non_temporal);
+    const auto dispatch = [&](auto lanes, auto rows) {
+        if (nt) run(lanes, rows, std::true_type{});
+        else run(lanes, rows, std::false_type{});
     };
-    if (nt) dispatch(std::true_type{});
-    else dispatch(std::false_type{});
+    const auto launch_rows = [&](auto lanes) {
+        if (m == 1) dispatch(lanes, std::integral_constant<int, 1>{});
+        else if (m == 2) dispatch(lanes, std::integral_constant<int, 2>{});
+        else dispatch(lanes, std::integral_constant<int, 4>{});
+    };
+    if (cdna2_variant_enabled(Cdna2Variant::Gemm)) launch_rows(std::integral_constant<int, 16>{});
+    else launch_rows(std::integral_constant<int, 32>{});
 }
 
 }  // namespace

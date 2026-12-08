@@ -1,0 +1,395 @@
+/* BF16 projection, expert, router and gather checks on a single gfx90a GCD. */
+#include "device_test_util.h"
+#include "rad_plugin.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <numeric>
+#include <type_traits>
+
+namespace {
+
+using rad_devtest::Device;
+using rad_devtest::hipcheck;
+using rad_devtest::tens;
+
+#define CHECK(expr) do { \
+    if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } \
+} while (0)
+
+constexpr uint16_t kBf16Sentinel = 0x7f7f;
+constexpr float kF32Sentinel = -12345.0f;
+
+std::vector<uint16_t> input(size_t count, uint32_t state, float scale = 1.0f)
+{
+    std::vector<uint16_t> v(count);
+    for (auto& x : v) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        const float value = (static_cast<int>(state >> 24) - 127) * (scale / 128.0f);
+        x = rad_f32_to_bf16(value);
+    }
+    return v;
+}
+
+double dot(const uint16_t* a, const uint16_t* b, int k, double* norm = nullptr)
+{
+    double sum = 0.0, abs_sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        const double product = (double)rad_bf16_to_f32(a[i]) * rad_bf16_to_f32(b[i]);
+        sum += product;
+        abs_sum += std::fabs(product);
+    }
+    if (norm) *norm = abs_sum;
+    return sum;
+}
+
+void close_bf16(uint16_t got, double want)
+{
+    CHECK(std::fabs(rad_bf16_to_f32(got) - want) <= 0.004 * std::fabs(want) + 0.002);
+}
+
+template <class T>
+void write_exact(std::ofstream* file, const std::vector<T>& v)
+{
+    if (!file) return;
+    file->write(reinterpret_cast<const char*>(v.data()), v.size() * sizeof(T));
+    CHECK(file->good());
+}
+
+void run(const KernelPlugin& plugin, const char* name, std::initializer_list<RadTensor> tensors,
+         std::initializer_list<RadParam> parameters, hipStream_t stream, bool replay,
+         const Device<int32_t>* scratch = nullptr)
+{
+    const auto* row = plugin.row(name);
+    CHECK(row && row->launch);
+    RadArgs args{};
+    args.t = tensors.begin();
+    args.n_t = tensors.size();
+    args.p = parameters.begin();
+    args.n_p = parameters.size();
+    if (scratch) {
+        args.scratch = scratch->p;
+        args.scratch_bytes = scratch->n * sizeof(int32_t);
+    }
+    if (!replay) {
+        CHECK(row->launch(&args, stream) == RAD_OK);
+    } else {
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture");
+        CHECK(row->launch(&args, stream) == RAD_OK);
+        hipcheck(hipStreamEndCapture(stream, &graph), "end capture");
+        hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+        for (int rep = 0; rep < 3; ++rep) hipcheck(hipGraphLaunch(exec, stream), "replay");
+        hipcheck(hipStreamSynchronize(stream), "finish replay");
+        hipcheck(hipGraphExecDestroy(exec), "destroy replay");
+        hipcheck(hipGraphDestroy(graph), "destroy graph");
+    }
+    hipcheck(hipStreamSynchronize(stream), "finish launch");
+}
+
+template <typename T>
+void dense(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k,
+           bool out_of_f16 = false)
+{
+    constexpr bool logits = std::is_same_v<T, float>;
+    constexpr T sentinel = logits ? static_cast<T>(kF32Sentinel) : static_cast<T>(kBf16Sentinel);
+    const char* name = logits ? "logits_gemm_bf16" : m > 16 ? "gemm_nt_bf16_tiled" : "gemm_nt_bf16_m16";
+    const int lda = k + 8, ldy = ((n + 7) & ~7) + 8;
+    const auto a = input((size_t)m * lda, 6652, out_of_f16 ? 0x1p20f : 1.0f);
+    const auto w = input((size_t)n * k, 5271, out_of_f16 ? 0x1p-20f : 1.0f);
+    const Device<uint16_t> da(a), dw(w);
+    const Device<T> dy(std::vector<T>((size_t)m * ldy + 16, sentinel));
+    const auto launch = [&](bool replay) {
+        run(plugin, name, { tens(da.p, RAD_BF16, { m, k }, { lda, 1 }),
+                            tens(dw.p, RAD_BF16, { n, k }),
+                            tens(dy.p, logits ? RAD_F32 : RAD_BF16, { m, n }, { ldy, 1 }) },
+            { RAD_INT("M", m), RAD_INT(logits ? "n_vocab" : "N", n),
+              RAD_INT(logits ? "n_embd" : "K", k), RAD_STR("dtype", "bf16") }, stream, replay);
+    };
+    launch(false);
+    const auto got = dy.get();
+    if (n < 4096) {
+        launch(true);
+        CHECK(dy.get() == got);
+    }
+    for (int i = 0; i < m; ++i) {
+        // Sample large vocabulary rows while still checking the first/last column and row guards.
+        const int stride = n > 4096 ? n / 63 : 1;
+        for (int j = 0; ; j = std::min(n - 1, j + stride)) {
+            double norm = 0.0;
+            const double want = dot(a.data() + (size_t)i * lda, w.data() + (size_t)j * k, k, &norm);
+            const auto value = got[(size_t)i * ldy + j];
+            if constexpr (logits) CHECK(std::fabs(value - want) <= 5e-6 * norm + 1e-6);
+            else close_bf16(value, want);
+            if (j == n - 1) break;
+        }
+        for (int j = n; j < ldy; ++j) CHECK(got[(size_t)i * ldy + j] == sentinel);
+    }
+    for (size_t i = (size_t)m * ldy; i < got.size(); ++i) CHECK(got[i] == sentinel);
+}
+
+struct Routing {
+    std::vector<int32_t> sorted, offsets;
+    explicit Routing(const std::vector<int32_t>& ids, int experts)
+        : sorted(ids.size(), -1), offsets(experts + 1) {
+        for (int id : ids) if (id >= 0 && id < experts) ++offsets[id + 1];
+        std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+        auto next = offsets;
+        for (size_t slot = 0; slot < ids.size(); ++slot) {
+            const int id = ids[slot];
+            if (id >= 0 && id < experts) sorted[next[id]++] = slot;
+        }
+    }
+};
+
+void experts(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k,
+             int ne, bool pointers, bool sorted_input, int live_per_token)
+{
+    constexpr int top_k = 8;
+    const int slots = m * top_k, a_rows = sorted_input ? slots : m;
+    const int lda = k + (pointers ? 8 : 3), ldw = k + (pointers ? 8 : 1), ldy = n + 5;
+    const int stored = pointers ? 4 : ne;
+    const int64_t expert_stride = (int64_t)n * ldw;
+    std::vector<int32_t> ids(slots, -1);
+    for (int t = 0; t < m; ++t)
+        for (int j = 0; j < live_per_token; ++j)
+            ids[t * top_k + j] = (j * 17 + 1) % ne;
+    const Routing route(ids, ne);
+    const auto a = input((size_t)a_rows * lda, 6048);
+    const auto w = input((size_t)stored * expert_stride, 5136);
+    const Device<uint16_t> da(a), dw(w), dy(std::vector<uint16_t>((size_t)slots * ldy + 16, kBf16Sentinel));
+    const Device<int32_t> sorted(route.sorted), offsets(route.offsets);
+    std::vector<const uint16_t*> refs;
+    if (pointers) {
+        for (int e = 0; e < ne; ++e) refs.push_back(dw.p + (e % stored) * expert_stride);
+    }
+    const Device<const uint16_t*> table(refs);
+    void* w_data = pointers ? static_cast<void*>(table.p) : static_cast<void*>(dw.p);
+    const auto launch = [&](bool replay) {
+        run(plugin, "moe_gemm_bf16", { tens(da.p, RAD_BF16, { a_rows, k }, { lda, 1 }),
+             tens(w_data, RAD_BF16, { ne, n, k }, { pointers ? 0 : expert_stride, ldw, 1 }),
+             tens(sorted.p, RAD_I32, { slots }), tens(offsets.p, RAD_I32, { ne + 1 }),
+             tens(dy.p, RAD_BF16, { slots, n }, { ldy, 1 }) },
+            { RAD_INT("M", m), RAD_INT("N", n), RAD_INT("K", k), RAD_INT("n_expert", ne),
+              RAD_INT("top_k", top_k), RAD_STR("a_order", sorted_input ? "sorted" : "token"),
+              RAD_STR("dtype", "bf16") }, stream, replay);
+    };
+    launch(false);
+    const auto got = dy.get();
+    launch(true);
+    CHECK(dy.get() == got);
+    for (int i = 0; i < slots; ++i) {
+        const int slot = route.sorted[i];
+        const auto first = got.begin() + (size_t)i * ldy;
+        if (slot < 0) CHECK(std::all_of(first, first + n, [](uint16_t x) { return x == 0; }));
+        else {
+            const size_t row = sorted_input ? i : slot / top_k;
+            const size_t expert = pointers ? ids[slot] % stored : ids[slot];
+            for (int j = 0; j < n; j += n < 256 ? 1 : 17)
+                close_bf16(first[j], dot(a.data() + row * lda, w.data() + expert * expert_stride + j * ldw, k));
+        }
+        CHECK(std::all_of(first + n, first + ldy, [](uint16_t x) { return x == kBf16Sentinel; }));
+    }
+    CHECK(std::all_of(got.end() - 16, got.end(), [](uint16_t x) { return x == kBf16Sentinel; }));
+}
+
+void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact,
+            int m, int local, bool shared, bool ties)
+{
+    constexpr int n = 256, k = 2048, top_k = 8;
+    constexpr int lda = k + 8, ldw = k + 8, ldl = n + 4, ldg = 3;
+    const int base = n - local;
+    const auto x = input((size_t)m * lda, 1887);
+    const auto w = ties ? std::vector<uint16_t>((size_t)n * ldw) : input((size_t)n * ldw, 1789);
+    const auto wg = input(ldw, 9025);
+    const Device<uint16_t> dx(x), dw(w), dgw(wg);
+    const Device<uint16_t> lg(std::vector<uint16_t>((size_t)m * ldl, kBf16Sentinel));
+    const Device<uint16_t> ew(std::vector<uint16_t>(m * top_k, kBf16Sentinel));
+    const Device<uint16_t> gate(std::vector<uint16_t>(m * ldg, kBf16Sentinel));
+    const Device<int32_t> ids(std::vector<int32_t>(m * top_k, -2));
+    const Device<int32_t> sorted(std::vector<int32_t>(m * top_k, -2));
+    const Device<int32_t> off(std::vector<int32_t>(local + 1, -2));
+    const Device<int32_t> cnt(std::vector<int32_t>(local, -2));
+    const auto launch = [&](bool replay) {
+        run(plugin, "router_gemm_topk_scatter_bf16", {
+                tens(dx.p, RAD_BF16, { m, k }, { lda, 1 }),
+                tens(dw.p, RAD_BF16, { n, k }, { ldw, 1 }),
+                shared ? tens(dgw.p, RAD_BF16, { 1, k }, { ldw, 1 }) : RadTensor{},
+                tens(lg.p, RAD_BF16, { m, n }, { ldl, 1 }),
+                tens(ids.p, RAD_I32, { m, top_k }), tens(ew.p, RAD_BF16, { m, top_k }),
+                tens(sorted.p, RAD_I32, { m * top_k }), tens(off.p, RAD_I32, { local + 1 }),
+                tens(cnt.p, RAD_I32, { local }),
+                shared ? tens(gate.p, RAD_BF16, { m, 1 }, { ldg, 1 }) : RadTensor{} },
+            { RAD_INT("K", k), RAD_INT("n_expert", n), RAD_INT("n_local", local),
+              RAD_INT("top_k", top_k), RAD_INT("expert_base", base), RAD_INT("norm", 1),
+              RAD_STR("dtype", "bf16") }, stream, replay);
+    };
+    launch(false);
+    const auto logits = lg.get(), weights = ew.get(), gates = gate.get();
+    const auto routed = ids.get(), order = sorted.get(), offsets = off.get(), counts = cnt.get();
+    launch(true);
+    CHECK(lg.get() == logits && ew.get() == weights && gate.get() == gates);
+    CHECK(ids.get() == routed && sorted.get() == order && off.get() == offsets && cnt.get() == counts);
+
+    std::vector<int32_t> local_ids(routed.size());
+    for (int i = 0; i < m; ++i) {
+        std::array<int, n> wanted{};
+        std::iota(wanted.begin(), wanted.end(), 0);
+        const auto* row_logits = logits.data() + i * ldl;
+        std::stable_sort(wanted.begin(), wanted.end(), [&](int a, int b) {
+            return rad_bf16_to_f32(row_logits[a]) > rad_bf16_to_f32(row_logits[b]);
+        });
+        for (int j = 0; j < top_k; ++j) {
+            CHECK(routed[i * top_k + j] == wanted[j]);
+            CHECK(rad_bf16_to_f32(weights[i * top_k + j]) > 0.0f);
+            local_ids[i * top_k + j] = wanted[j] - base;
+        }
+        for (int j = 0; j < n; ++j)
+            close_bf16(row_logits[j], dot(x.data() + i * lda, w.data() + j * ldw, k));
+        for (int j = n; j < ldl; ++j) CHECK(row_logits[j] == kBf16Sentinel);
+        if (shared) close_bf16(gates[i * ldg], dot(x.data() + i * lda, wg.data(), k));
+        else CHECK(gates[i * ldg] == kBf16Sentinel);
+        for (int j = 1; j < ldg; ++j) CHECK(gates[i * ldg + j] == kBf16Sentinel);
+    }
+    const Routing route(local_ids, local);
+    CHECK(order == route.sorted && offsets == route.offsets);
+    for (int e = 0; e < local; ++e) CHECK(counts[e] == offsets[e + 1] - offsets[e]);
+    write_exact(exact, logits);
+    write_exact(exact, gates);
+    write_exact(exact, routed);
+    write_exact(exact, weights);
+    write_exact(exact, order);
+    write_exact(exact, offsets);
+    write_exact(exact, counts);
+}
+
+template <class W>
+void gather(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact,
+            int m, int n, int top_k, bool shared, bool sigmoid)
+{
+    constexpr bool f32 = std::is_same_v<W, float>;
+    const int slots = m * top_k, ye_ld = n + 3, sh_ld = n + 5, yd = n + 7, gd = 3;
+    std::vector<int32_t> ids(slots, -1);
+    for (int i = 0; i < slots; ++i)
+        if (i % 4) ids[i] = (i * 7) % 11;
+    const Routing route(ids, 11);
+    const auto eig = input((size_t)slots * ye_ld, 3851);
+    const auto sh = input((size_t)m * sh_ld, 1796);
+    std::vector<uint16_t> gate(m * gd, kBf16Sentinel);
+    for (int i = 0; i < m; ++i) gate[i * gd] = rad_f32_to_bf16(i % 2 ? 0.75f : -0.25f);
+    std::vector<W> weights(slots);
+    for (int i = 0; i < slots; ++i) {
+        const float w = (i % 7 - 3) / 16.0f;
+        if constexpr (f32) weights[i] = w + 1e-5f;
+        else weights[i] = rad_f32_to_bf16(w);
+    }
+    const Device<uint16_t> de(eig), ds(sh), dg(gate);
+    const Device<uint16_t> y(std::vector<uint16_t>((size_t)m * yd + 16, kBf16Sentinel));
+    const Device<W> ew(weights);
+    const Device<int32_t> sorted(route.sorted), scratch(std::vector<int32_t>(slots, -2));
+    const auto launch = [&](bool replay) {
+        run(plugin, "moe_gather_bf16", {
+                tens(de.p, RAD_BF16, { slots, n }, { ye_ld, 1 }),
+                tens(ew.p, f32 ? RAD_F32 : RAD_BF16, { m, top_k }), tens(sorted.p, RAD_I32, { slots }),
+                shared ? tens(ds.p, RAD_BF16, { m, n }, { sh_ld, 1 }) : RadTensor{},
+                shared ? tens(dg.p, RAD_BF16, { m, 1 }, { gd, 1 }) : RadTensor{},
+                tens(y.p, RAD_BF16, { m, n }, { yd, 1 }) },
+            { RAD_INT("n", n), RAD_INT("top_k", top_k), RAD_STR("act", sigmoid ? "sigmoid" : "none") },
+            stream, replay, &scratch);
+    };
+    launch(false);
+    const auto got = y.get();
+    launch(true);
+    CHECK(y.get() == got);
+    std::vector<int32_t> inv(slots, -1);
+    for (int i = 0; i < slots; ++i) if (route.sorted[i] >= 0) inv[route.sorted[i]] = i;
+    for (int i = 0; i < m; ++i) {
+        for (int col = 0; col < n; ++col) {
+            float sum = 0.0f;
+            for (int j = 0; j < top_k; ++j) {
+                const int slot = i * top_k + j, row = inv[slot];
+                if (row < 0) continue;
+                float weight;
+                if constexpr (f32) weight = weights[slot];
+                else weight = rad_bf16_to_f32(weights[slot]);
+                sum = std::fma(weight, rad_bf16_to_f32(eig[(size_t)row * ye_ld + col]), sum);
+            }
+            uint16_t want = rad_f32_to_bf16(sum);
+            if (shared) {
+                const float g0 = rad_bf16_to_f32(gate[i * gd]);
+                const float g = sigmoid ? 1.0f / (1.0f + std::exp(-g0)) : g0;
+                const float s = rad_bf16_to_f32(rad_f32_to_bf16(rad_bf16_to_f32(sh[(size_t)i * sh_ld + col]) * g));
+                want = rad_f32_to_bf16(s + rad_bf16_to_f32(want));
+            }
+            if (sigmoid) close_bf16(got[(size_t)i * yd + col], rad_bf16_to_f32(want));
+            else CHECK(got[(size_t)i * yd + col] == want);
+        }
+        for (int col = n; col < yd; ++col) CHECK(got[(size_t)i * yd + col] == kBf16Sentinel);
+    }
+    CHECK(std::all_of(got.end() - 16, got.end(), [](uint16_t x) { return x == kBf16Sentinel; }));
+    write_exact(exact, got);
+}
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    CHECK(argc == 2 || argc == 3);
+    int count = 0, device = -1;
+    if (hipGetDeviceCount(&count) == hipSuccess) {
+        for (int i = 0; i < count; ++i) {
+            hipDeviceProp_t prop{};
+            hipcheck(hipGetDeviceProperties(&prop, i), "device props");
+            if (std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0) { device = i; break; }
+        }
+    }
+    if (device < 0) return 77;
+    hipcheck(hipSetDevice(device), "select gfx90a");
+    KernelPlugin plugin;
+    plugin.open_or_throw(argv[1], false);
+    hipStream_t stream = nullptr;
+    hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    std::ofstream file;
+    std::ofstream* exact = nullptr;
+    if (argc == 3) {
+        file.open(argv[2], std::ios::binary);
+        CHECK(file.good());
+        exact = &file;
+    }
+
+    for (int m : { 1, 2, 4, 5, 8, 15, 16, 17 }) dense<uint16_t>(plugin, stream, m, 513, 72, true);
+    dense<uint16_t>(plugin, stream, 1, 32, 2048);
+    dense<uint16_t>(plugin, stream, 4, 16, 2048);
+    dense<uint16_t>(plugin, stream, 2, 512, 2048);
+    dense<uint16_t>(plugin, stream, 4, 256, 2048);
+    dense<uint16_t>(plugin, stream, 1, 2048, 256);
+    dense<uint16_t>(plugin, stream, 4, 2048, 128);
+    dense<float>(plugin, stream, 1, 124160, 2048);
+    dense<float>(plugin, stream, 1, 62080, 2048);
+    dense<float>(plugin, stream, 4, 513, 96, true);
+
+    experts(plugin, stream, 1, 1024, 2048, 128, true, false, 3);
+    experts(plugin, stream, 4, 2048, 512, 64, true, true, 8);
+    experts(plugin, stream, 5, 2048, 512, 128, true, true, 5);
+    experts(plugin, stream, 1, 73, 24, 11, false, false, 0);
+    experts(plugin, stream, 2, 73, 24, 11, false, true, 8);
+    experts(plugin, stream, 17, 73, 24, 11, false, false, 8);
+
+    router(plugin, stream, exact, 1, 64, true, true);
+    router(plugin, stream, exact, 4, 128, true, false);
+    router(plugin, stream, exact, 16, 64, true, false);
+    router(plugin, stream, exact, 17, 128, true, false);
+    router(plugin, stream, exact, 2, 64, false, false);
+    gather<uint16_t>(plugin, stream, exact, 1, 2048, 8, true, true);
+    gather<float>(plugin, stream, exact, 4, 521, 8, true, false);
+    gather<uint16_t>(plugin, stream, exact, 5, 73, 8, false, false);
+    gather<float>(plugin, stream, exact, 1, 73, 9, false, false);
+
+    hipcheck(hipStreamDestroy(stream), "destroy stream");
+    std::puts("CDNA2 BF16 projection, MoE, router and gather checks passed");
+}

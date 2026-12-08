@@ -23,6 +23,8 @@
 #include "cdna_launch.h"
 #if defined(RAD_CDNA2)
 #include "cdna2_mfma.h"
+#include "cdna2_moe_gather.h"
+#include "cdna2_variants.h"
 #endif
 
 namespace {
@@ -219,6 +221,30 @@ moe_gather_kernel(const uint16_t* __restrict__ ye, long long ye_ld, const void* 
 }
 
 #if defined(RAD_CDNA2)
+constexpr int kTinyGatherTopK = 8;
+constexpr int kTinyGatherSlots = 32;
+
+template <bool EW_F32>
+__global__ void __launch_bounds__(256)
+cdna2_tiny_gather_kernel(const uint16_t* ye, int64_t ye_ld, const void* ew,
+                         const int32_t* sorted, int slots, const uint16_t* sh,
+                         int64_t sh_ld, const uint16_t* sg, int64_t sg_ld, bool sigmoid,
+                         uint16_t* y, int64_t y_ld, int n, int top_k)
+{
+    __shared__ int32_t inv[kTinyGatherTopK];
+    const int token = blockIdx.y;
+    cdna2_moe_build_inv(sorted, slots, token, top_k, inv);
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n) return;
+
+    const void* ew_row = EW_F32 ? static_cast<const void*>(static_cast<const float*>(ew) + token * top_k)
+                               : static_cast<const void*>(static_cast<const uint16_t*>(ew) + token * top_k);
+    const auto* shared_row = sh ? sh + token * sh_ld : nullptr;
+    const float gate = sh ? cdna2_moe_shared_gate(sg[token * sg_ld], sigmoid) : 0.0f;
+    y[token * y_ld + col] = cdna2_moe_gather_column<EW_F32>(ye, ye_ld, ew_row, inv, top_k,
+                                                            shared_row, gate, col);
+}
+
 __device__ __forceinline__ int moe_expert_at(int slot, const int32_t* offsets, int experts)
 {
     int expert = 0, end = experts;
@@ -237,8 +263,37 @@ __device__ __forceinline__ const uint16_t* moe_weight_at(const void* weights,
                   : static_cast<const uint16_t* const*>(weights)[expert];
 }
 
-/* Each wave handles one output channel of one routed token. Decode typically sends only one
- * token to each expert, so the work is distributed over output channels instead of tile rows. */
+/* Give each half wave one weight row in 16-byte vectors. Pointer table entries are on the
+ * device, so the same kernel still handles a legacy unaligned entry safely. */
+__device__ __forceinline__ float moe_halfwave_dot_bf16(const uint16_t* a, const uint16_t* w,
+                                                        int k, int lane)
+{
+    const bool aligned = ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(w)) & 15) == 0;
+    float acc[4]{};
+    for (int j = lane * 8; j < k; j += 32 * 8) {
+        uint4 av, wv;
+        if (aligned) {
+            av = *reinterpret_cast<const uint4*>(a + j);
+            wv = *reinterpret_cast<const uint4*>(w + j);
+        } else {
+            __builtin_memcpy(&av, a + j, sizeof(av));
+            __builtin_memcpy(&wv, w + j, sizeof(wv));
+        }
+        const uint32_t ab[4] = { av.x, av.y, av.z, av.w };
+        const uint32_t wb[4] = { wv.x, wv.y, wv.z, wv.w };
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[i] = __fmaf_rn(__uint_as_float(ab[i] << 16), __uint_as_float(wb[i] << 16), acc[i]);
+            acc[i] = __fmaf_rn(__uint_as_float(ab[i] & 0xffff0000u),
+                               __uint_as_float(wb[i] & 0xffff0000u), acc[i]);
+        }
+    }
+    return cdna_xor_sum<32>((acc[0] + acc[1]) + (acc[2] + acc[3]));
+}
+
+/* A lane group handles one output channel of one routed token. Decode usually sends only
+ * one token to each expert, so columns expose the parallelism. */
+template <int LANES>
 __global__ void moe_gemv_bf16_kernel(const uint16_t* a, const void* weights,
                                      const int32_t* sorted, const int32_t* offsets,
                                      uint16_t* y, int n, int k, int experts,
@@ -246,8 +301,8 @@ __global__ void moe_gemv_bf16_kernel(const uint16_t* a, const void* weights,
                                      int64_t a_ld, int64_t w_step, int64_t w_ld, int64_t y_ld)
 {
     const int slot = blockIdx.y;
-    const int lane = threadIdx.x & (kWave - 1);
-    const int col = blockIdx.x * 4 + threadIdx.x / kWave;
+    const int lane = threadIdx.x & (LANES - 1);
+    const int col = blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
     if (col >= n) return;
 
     float value = 0.0f;
@@ -255,8 +310,12 @@ __global__ void moe_gemv_bf16_kernel(const uint16_t* a, const void* weights,
         const int token = sorted[slot];
         const int64_t row = sorted_input ? slot : (token < 0 ? -1 : token / top_k);
         const auto* w = moe_weight_at(weights, w_step, moe_expert_at(slot, offsets, experts));
-        if (w && row >= 0 && row < a_rows)
-            value = cdna2_wave_dot_bf16(a + row * a_ld, w + col * w_ld, k, lane);
+        if (w && row >= 0 && row < a_rows) {
+            if constexpr (LANES == kWave)
+                value = cdna2_wave_dot_bf16(a + row * a_ld, w + col * w_ld, k, lane);
+            else
+                value = moe_halfwave_dot_bf16(a + row * a_ld, w + col * w_ld, k, lane);
+        }
     }
     if (lane == 0) y[(int64_t)slot * y_ld + col] = f32_to_bf16(value);
 }
@@ -461,15 +520,11 @@ qsa_score_kernel(const uint16_t* __restrict__ q, long long q_ld, const uint16_t*
  * (N = 1). A wave owns one n and up to 64 rows (blockIdx.y), lanes taking 8 columns at a time. */
 constexpr int kGvRows = 64;
 
-__global__ void __launch_bounds__(256)
-gemv_bf16_kernel(const uint16_t* __restrict__ x, long long ldx, const uint16_t* __restrict__ w,
-                 long long ldw, uint16_t* __restrict__ y, long long ldy, int M, int N, int K)
+__device__ __forceinline__ void gemv_bf16_column(const uint16_t* x, long long ldx,
+    const uint16_t* wr, uint16_t* y, long long ldy, int M, int K)
 {
     const int lane = (int)threadIdx.x & 63;
-    const int n = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 6);
-    if (n >= N) return;
     const int m0 = (int)blockIdx.y * kGvRows, m1 = min(M, m0 + kGvRows);
-    const uint16_t* wr = w + (long long)n * ldw;
     for (int m = m0; m < m1; ++m) {
         const uint16_t* xr = x + (long long)m * ldx;
         float acc = 0.0f;
@@ -483,9 +538,34 @@ gemv_bf16_kernel(const uint16_t* __restrict__ x, long long ldx, const uint16_t* 
             }
         }
         acc = wave_sum(acc);
-        if (lane == 0) y[(long long)m * ldy + n] = f32_to_bf16_rne(acc);
+        if (lane == 0) y[(long long)m * ldy] = f32_to_bf16_rne(acc);
     }
 }
+
+__global__ void __launch_bounds__(256)
+gemv_bf16_kernel(const uint16_t* __restrict__ x, long long ldx, const uint16_t* __restrict__ w,
+                 long long ldw, uint16_t* __restrict__ y, long long ldy, int M, int N, int K)
+{
+    const int n = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 6);
+    if (n < N) gemv_bf16_column(x, ldx, w + (long long)n * ldw, y + n, ldy, M, K);
+}
+
+#if defined(RAD_CDNA2)
+/* An extra block computes the shared gate using the same Wave64 dot as the old second launch. */
+__global__ void __launch_bounds__(256)
+cdna2_router_shared_kernel(const uint16_t* x, int64_t ldx, const uint16_t* w, int64_t ldw,
+                            uint16_t* y, int64_t ldy, const uint16_t* gate_w, uint16_t* gate,
+                            int64_t gate_ld, int M, int N, int K)
+{
+    const int wave = (int)threadIdx.x >> 6;
+    if (blockIdx.x + 1 == gridDim.x) {
+        if (wave == 0) gemv_bf16_column(x, ldx, gate_w, gate, gate_ld, M, K);
+        return;
+    }
+    const int n = (int)blockIdx.x * 4 + wave;
+    if (n < N) gemv_bf16_column(x, ldx, w + (int64_t)n * ldw, y + n, ldy, M, K);
+}
+#endif
 
 int launch_gemv_bf16(const uint16_t* x, long long ldx, const uint16_t* w, long long ldw,
                      uint16_t* y, long long ldy, long long M, long long N, long long K,
@@ -713,13 +793,25 @@ extern "C" int cdna_rad_moe_gather(const RadArgs* a, RadStream s)
         sg_ld = cdna_rows_pitch(sg, 1, &r2);
         if (sh_ld < n || sg_ld < 1 || r1 < M || r2 < M) return CDNA_NO(RAD_E_STRIDE);
     }
+    hipStream_t st = (hipStream_t)s;
+    const dim3 g((unsigned)((n + 255) / 256), (unsigned)M);
+#if defined(RAD_CDNA2)
+    if (T <= kTinyGatherSlots && k <= kTinyGatherTopK && cdna2_variant_enabled(Cdna2Variant::Moe)) {
+        const auto launch = ew->dtype == RAD_F32 ? cdna2_tiny_gather_kernel<true>
+                                                 : cdna2_tiny_gather_kernel<false>;
+        CDNA_KLAUNCH(launch, g, dim3(256), st, static_cast<const uint16_t*>(ye->data), ye_ld,
+                     ew->data, static_cast<const int32_t*>(sorted->data), (int)T,
+                     sh ? static_cast<const uint16_t*>(sh->data) : nullptr, sh_ld,
+                     sg ? static_cast<const uint16_t*>(sg->data) : nullptr, sg_ld, sig,
+                     static_cast<uint16_t*>(Y->data), y_ld, (int)n, (int)k);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+#endif
     if (!a->scratch || a->scratch_bytes < T * 4) return CDNA_NO(RAD_E_SCRATCH);
     int32_t* inv = (int32_t*)a->scratch;
-    hipStream_t st = (hipStream_t)s;
     if (hipMemsetAsync(inv, 0xff, (size_t)T * 4, st) != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
     CDNA_KLAUNCH(moe_inv_kernel, dim3((unsigned)((T + 255) / 256)), dim3(256), st,
                  (const int32_t*)sorted->data, inv, (int)T);
-    const dim3 g((unsigned)((n + 255) / 256), (unsigned)M);
     if (ew->dtype == RAD_F32)
         CDNA_KLAUNCH(moe_gather_kernel<true>, g, dim3(256), st, (const uint16_t*)ye->data, ye_ld,
                      ew->data, inv, sh ? (const uint16_t*)sh->data : nullptr, sh_ld,
@@ -774,9 +866,15 @@ extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
     auto* indices = static_cast<const int32_t*>(sorted->data);
     auto* ranges = static_cast<const int32_t*>(offsets->data);
     if (slots <= top_k * 4) {
-        CDNA_KLAUNCH(moe_gemv_bf16_kernel, dim3((n + 3) / 4, slots), dim3(4 * kWave), (hipStream_t)s,
-                     src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
-                     sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+        if (cdna2_variant_enabled(Cdna2Variant::Moe)) {
+            CDNA_KLAUNCH(moe_gemv_bf16_kernel<32>, dim3((n + 7) / 8, slots), dim3(4 * kWave), (hipStream_t)s,
+                         src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
+                         sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+        } else {
+            CDNA_KLAUNCH(moe_gemv_bf16_kernel<kWave>, dim3((n + 3) / 4, slots), dim3(4 * kWave), (hipStream_t)s,
+                         src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
+                         sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+        }
     } else {
         CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(4 * kWave), (hipStream_t)s,
                      src, w->data, indices, ranges, dst, (int)slots, (int)n, (int)k, (int)experts,
@@ -889,17 +987,33 @@ extern "C" int cdna_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s)
         cdna_numel(sorted) < M * k || cdna_numel(off) < nl + 1 || cdna_numel(cnt) < nl)
         return CDNA_NO(RAD_E_SHAPE);
     hipStream_t st = (hipStream_t)s;
-    int rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)b->data, ldb,
-                              (uint16_t*)lg->data, ldl, M, ne, K, st);
-    if (rc != RAD_OK) return CDNA_NO(rc);
+    long long ldg = 0, ldo = 0;
     if (gb) {
         long long gr = 0, mg = 0;
-        const long long ldg = cdna_rows_pitch(gb, K, &gr);
-        const long long ldo = cdna_rows_pitch(gate, 1, &mg);
+        ldg = cdna_rows_pitch(gb, K, &gr);
+        ldo = cdna_rows_pitch(gate, 1, &mg);
         if (ldg < K || gr < 1 || ldo < 1 || mg < M) return CDNA_NO(RAD_E_STRIDE);
-        rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)gb->data, ldg,
-                              (uint16_t*)gate->data, ldo, M, 1, K, st);
+    }
+#if defined(RAD_CDNA2)
+    if (gb && M <= kScatWaves && cdna2_variant_enabled(Cdna2Variant::Moe)) {
+        if (K % 8 || ldx % 8 || ldb % 8 || ldg % 8 || !cdna_aligned(x->data, 16) ||
+            !cdna_aligned(b->data, 16) || !cdna_aligned(gb->data, 16)) return CDNA_NO(RAD_E_SHAPE);
+        CDNA_KLAUNCH(cdna2_router_shared_kernel, dim3((unsigned)((ne + 3) / 4 + 1)), dim3(256), st,
+                     (const uint16_t*)x->data, ldx, (const uint16_t*)b->data, ldb,
+                     (uint16_t*)lg->data, ldl, (const uint16_t*)gb->data, (uint16_t*)gate->data,
+                     ldo, (int)M, (int)ne, (int)K);
+        if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
+    } else
+#endif
+    {
+        int rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)b->data, ldb,
+                                  (uint16_t*)lg->data, ldl, M, ne, K, st);
         if (rc != RAD_OK) return CDNA_NO(rc);
+        if (gb) {
+            rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)gb->data, ldg,
+                                  (uint16_t*)gate->data, ldo, M, 1, K, st);
+            if (rc != RAD_OK) return CDNA_NO(rc);
+        }
     }
     if (M <= kScatWaves) {
         if (ne <= 256)
