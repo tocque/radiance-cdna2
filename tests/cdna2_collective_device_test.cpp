@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <functional>
 #include <thread>
 
@@ -34,7 +35,8 @@ uint32_t gather_input(int rank, int pass, int step, int i) {
            (unsigned(pass) << 16) | (unsigned(step) << 13) | unsigned(i % 8192);
 }
 
-void run_rank(int rank, int device, int world, const RadKernelInfo& reduce, const RadKernelInfo& gather) {
+void run_rank(int rank, int device, int world, const RadKernelInfo& reduce,
+              const RadKernelInfo& gather, std::barrier<>& ranks) {
     hipcheck(hipSetDevice(device), "set device");
     hipStream_t queue = nullptr;
     hipcheck(hipStreamCreateWithFlags(&queue, hipStreamNonBlocking), "create stream");
@@ -72,6 +74,8 @@ void run_rank(int rank, int device, int world, const RadKernelInfo& reduce, cons
 
     hipGraph_t graph = nullptr;
     hipGraphExec_t exec = nullptr;
+    // Device construction and readback use the legacy stream. Keep them outside every capture.
+    ranks.arrive_and_wait();
     hipcheck(hipStreamBeginCapture(queue, hipStreamCaptureModeThreadLocal), "begin capture");
     for (size_t step = 0; step < kElems.size(); ++step) {
         const RadTensor rt[] = { tens(xr.p + step * rx_step, RAD_BF16, { kElems[step] }),
@@ -86,6 +90,7 @@ void run_rank(int rank, int device, int world, const RadKernelInfo& reduce, cons
         CHECK(gather.launch(&ag, queue) == RAD_OK);
     }
     hipcheck(hipStreamEndCapture(queue, &graph), "end capture");
+    ranks.arrive_and_wait();
     hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
 
     for (int pass = 0; pass < 6; ++pass) {
@@ -131,8 +136,10 @@ void check(const KernelPlugin& plugin, const std::vector<int>& devices, bool pee
     CHECK(gather && gather->init && gather->fini && gather->launch);
     std::vector<std::thread> ranks;
     const int world = devices.size();
+    std::barrier capture_gate(world);
     for (int rank = 0; rank < world; ++rank)
-        ranks.emplace_back(run_rank, rank, devices[rank], world, std::cref(*reduce), std::cref(*gather));
+        ranks.emplace_back(run_rank, rank, devices[rank], world,
+                           std::cref(*reduce), std::cref(*gather), std::ref(capture_gate));
     for (auto& r : ranks) r.join();
     std::printf("TP%d %s graph replay passed\n", world, peer ? "peer" : "pinned host");
 }
