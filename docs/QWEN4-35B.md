@@ -44,9 +44,10 @@ models:
 
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
-`RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. With the variable unset,
-the plugin uses its measured defaults. Use `baseline` for the original CDNA2 paths, or a
-comma-separated list for an explicit selection.
+`RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. The MI250 defaults enable
+`gather-ar,moe`, including the underlying `hc-ar` fusion. Use `baseline` for the original CDNA2
+paths, or a comma-separated list to select variants explicitly. `two-shot`, `gemm` and `chain`
+are opt-in.
 
 | Variant | Eligible paths |
 |---|---|

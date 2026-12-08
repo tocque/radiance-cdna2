@@ -15,7 +15,9 @@ enum class Cdna2Variant : unsigned {
 
 inline bool cdna2_variant_enabled(Cdna2Variant variant)
 {
-    constexpr unsigned defaults = 0;
+    constexpr unsigned defaults = static_cast<unsigned>(Cdna2Variant::HcAr) |
+                                  static_cast<unsigned>(Cdna2Variant::GatherAr) |
+                                  static_cast<unsigned>(Cdna2Variant::Moe);
     static const unsigned enabled = [] {
         const auto* env = std::getenv("RADIANCE_CDNA2_VARIANTS");
         if (!env || !*env) return defaults;
