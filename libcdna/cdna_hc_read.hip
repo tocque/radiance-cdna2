@@ -1,5 +1,5 @@
 /* cdna_hc_read.hip -- Qwen4's gated residual read (`hc_read`) and MTP head entry (`mtp_enter`) for
- * AMD CDNA1 (gfx908, Instinct MI100, Wave64).
+ * AMD CDNA Wave64. CDNA2 additionally reads plain BF16 mixing matrices.
  *
  * hc_read, per row of the hc * n wide stream h (libref/ref_hc.cpp):
  *   N      = bf16(h * rsqrt(mean_stream(h^2) + eps) * (w + wadd))      one rsqrt per stream
@@ -29,14 +29,18 @@
 #include "cdna_args.h"
 #include "cdna_launch.h"
 #include "rad_planes.h"
+#if defined(RAD_CDNA2)
+#include "cdna2_mfma.h"
+#endif
 
 namespace {
 
 constexpr int kChunkRows = 256;
 constexpr int kMaxHc     = 8;
 
+#if defined(RAD_CDNA2)
 __global__ void hc_gemm_bf16_kernel(const uint16_t* a, const uint16_t* w, float* y,
-                                    int m, int n, int k, int64_t w_ld)
+                                   int m, int n, int k, int64_t w_ld)
 {
     const int lane = threadIdx.x & 63;
     const int row = blockIdx.y * 16;
@@ -44,12 +48,12 @@ __global__ void hc_gemm_bf16_kernel(const uint16_t* a, const uint16_t* w, float*
     const int col = blockIdx.x * 64 + (threadIdx.x / kWave) * 16 + (lane & 15);
     const int part = lane >> 4;
     v4float acc{};
-    for (int base = 0; base < k; base += 8) {
-        const int j = base + 2 * part;
-        v2short af{}, wf{};
+    for (int base = 0; base < k; base += 16) {
+        const int j = base + 4 * part;
+        cdna2_bf16x4 af{}, wf{};
         if (ar < m) __builtin_memcpy(&af, a + (int64_t)ar * k + j, sizeof(af));
         if (col < n) __builtin_memcpy(&wf, w + col * w_ld + j, sizeof(wf));
-        acc = mfma_bf16(af, wf, acc);
+        acc = cdna2_mfma_bf16(af, wf, acc);
     }
     if (col < n) {
         for (int i = 0; i < 4; ++i) {
@@ -58,13 +62,18 @@ __global__ void hc_gemm_bf16_kernel(const uint16_t* a, const uint16_t* w, float*
         }
     }
 }
+#endif
 
 int hc_gemm(const uint16_t* a, const RadTensor& w, float* y, int m, int n, int k, RadStream s)
 {
-    if (w.dtype != RAD_BF16) return cdna_joined_gemm(a, k, w.data, y, n, m, n, k, 1, s);
-    CDNA_KLAUNCH(hc_gemm_bf16_kernel, dim3((n + 63) / 64, (m + 15) / 16), dim3(256),
-                 (hipStream_t)s, a, static_cast<const uint16_t*>(w.data), y, m, n, k, w.stride[0]);
-    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+#if defined(RAD_CDNA2)
+    if (w.dtype == RAD_BF16) {
+        CDNA_KLAUNCH(hc_gemm_bf16_kernel, dim3((n + 63) / 64, (m + 15) / 16), dim3(256),
+                     (hipStream_t)s, a, static_cast<const uint16_t*>(w.data), y, m, n, k, w.stride[0]);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+#endif
+    return cdna_joined_gemm(a, k, w.data, y, n, m, n, k, 1, s);
 }
 
 __device__ __forceinline__ uint16_t to_bf16(float f)
@@ -76,6 +85,42 @@ __device__ __forceinline__ uint16_t to_bf16(float f)
 }
 __device__ __forceinline__ float bfv(uint16_t v) { return __uint_as_float((uint32_t)v << 16); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+#if defined(RAD_CDNA2)
+/* Decode uses one wave per output rather than a 16-token matrix tile. Each wave reads BF16
+ * directly and fuses its epilogue, keeping the same rounding at SiLU, sigmoid, and the mix. */
+__global__ void hc_down_bf16_small_kernel(const uint16_t* N, const uint16_t* down, uint16_t* d,
+                                          int hn, int lr, int64_t weight_ld, float inv_hc)
+{
+    const int lane = threadIdx.x & (kWave - 1);
+    const int row = blockIdx.y;
+    const int out = blockIdx.x * 2 + threadIdx.x / kWave;
+    const float sum = cdna2_wave_dot_bf16(N + (int64_t)row * hn, down + out * weight_ld, hn, lane);
+    if (lane == 0) {
+        const float v = sum * inv_hc;
+        d[(int64_t)row * lr + out] = to_bf16(v * sigm(v));
+    }
+}
+
+__global__ void hc_up_mix_bf16_small_kernel(const uint16_t* d, const uint16_t* up,
+                                            const uint16_t* N, uint16_t* x, int n, int hc,
+                                            int lr, int64_t weight_ld, int64_t xrow)
+{
+    const int lane = threadIdx.x & (kWave - 1);
+    const int row = blockIdx.y;
+    const int channel = blockIdx.x * 4 + threadIdx.x / kWave;
+    const uint16_t* activation = d + (int64_t)row * lr;
+    const uint16_t* norms = N + (int64_t)row * hc * n;
+    float acc = 0.0f;
+    for (int stream = 0; stream < hc; ++stream) {
+        const int i = stream * n + channel;
+        const float gate = cdna2_wave_dot_bf16(activation, up + i * weight_ld, lr, lane);
+        if (lane == 0) acc = fmaf(bfv(to_bf16(sigm(gate))), bfv(norms[i]), acc);
+    }
+    if (lane == 0) x[row * xrow + channel] = to_bf16(acc / (float)hc);
+}
+#endif
+
 /* A norm weight: bf16 or f32 (the loader may widen a small checkpoint vector). */
 __device__ __forceinline__ float wv(const void* w, int f32, long long i)
 {
@@ -551,7 +596,12 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
     live(injw); live(inj); live(q); live(sc); live(rq); live(rs);
     if (!h || !w || !down || !up || !x || !h->data || !w->data || !down->data || !up->data || !x->data)
         return CDNA_NO(RAD_E_INVAL);
-    const auto mix_dtype = [](uint32_t dt) { return dt == RAD_BF16 || dt == RAD_F8E4M3 || dt == RAD_I8; };
+    const auto mix_dtype = [](uint32_t dt) {
+#if defined(RAD_CDNA2)
+        if (dt == RAD_BF16) return true;
+#endif
+        return dt == RAD_F8E4M3 || dt == RAD_I8;
+    };
     if (h->dtype != RAD_BF16 || (w->dtype != RAD_BF16 && w->dtype != RAD_F32) || x->dtype != RAD_BF16 ||
         !mix_dtype(down->dtype) || !mix_dtype(up->dtype) ||
         (injw && injw->dtype != RAD_BF16) || (inj && inj->dtype != RAD_BF16))
@@ -567,11 +617,13 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
     if (n <= 0 || hc < 2 || hc > kMaxHc || lr <= 0 || lr % 32 || (hc * n) % 32)
         return CDNA_NO(RAD_E_SHAPE);
     const long long hn = hc * n;
+#if defined(RAD_CDNA2)
     const auto matrix_fits = [](const RadTensor& t, int64_t n, int64_t k) {
         return t.dtype != RAD_BF16 || (t.rank == 2 && t.shape[0] >= n && t.shape[1] >= k &&
                                       t.stride[0] >= k && t.stride[1] == 1);
     };
     if (!matrix_fits(*down, lr, hn) || !matrix_fits(*up, hn, lr)) return CDNA_NO(RAD_E_SHAPE);
+#endif
     long long rows = 0, xr = 0;
     const long long hrow = cdna_rows_pitch(h, hn, &rows);
     const long long xrow = cdna_rows_pitch(x, n, &xr);
@@ -634,6 +686,18 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                      injw ? (const uint16_t*)injw->data : nullptr, injw_ld, Nb,
                      inj ? (uint16_t*)inj->data + r0 * inj_ld : nullptr, inj_ld, (int)n, (int)hc,
                      eps, wadd);
+#if defined(RAD_CDNA2)
+        if (rc <= 4 && n % 4 == 0 && down->dtype == RAD_BF16 && up->dtype == RAD_BF16) {
+            CDNA_KLAUNCH(hc_down_bf16_small_kernel, dim3((unsigned)(lr / 2), (unsigned)rc),
+                         dim3(2 * kWave), st, Nb, static_cast<const uint16_t*>(down->data), db,
+                         (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
+            CDNA_KLAUNCH(hc_up_mix_bf16_small_kernel, dim3((unsigned)(n / 4), (unsigned)rc),
+                         dim3(4 * kWave), st, db, static_cast<const uint16_t*>(up->data), Nb,
+                         static_cast<uint16_t*>(x->data) + r0 * xrow, (int)n, (int)hc, (int)lr,
+                         up->stride[0], xrow);
+            continue;
+        }
+#endif
         int e = hc_gemm(Nb, *down, Db, rc, (int)lr, (int)hn, s);
         if (e != RAD_OK) return CDNA_NO(e);
         const int tot = rc * (int)lr;

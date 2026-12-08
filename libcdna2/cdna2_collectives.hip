@@ -1,8 +1,8 @@
-/* Exact TP collectives for CDNA. A GPU publishes its input in an uncached peer-visible
- * allocation (or a coherent host allocation when P2P is disabled), then reads the ranks
- * in order. Each block owns the same elements across launches, including shorter batches.
- * A second handshake protects the staging buffer from reuse before every rank has read it.
- * Tickets live on the device, so replaying a captured step advances them as usual. */
+/* Exact TP collectives for CDNA2. Ranks publish to uncached peer-visible VRAM or coherent
+ * host buffers and read the inputs in rank order. Same-OAM MI250 TP2 can alternate two VRAM
+ * buffers with one handshake instead of waiting for both readers to finish at every launch.
+ * Each block owns the same elements across launches, including shorter batches. Tickets
+ * live on the device, so replaying a captured step advances them as usual. */
 #include "cdna_args.h"
 #include "cdna_common.h"
 #include "cdna_launch.h"
@@ -13,9 +13,12 @@
 #include <climits>
 #include <condition_variable>
 #include <cstring>
+#include <dirent.h>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <tuple>
 
 namespace {
@@ -23,6 +26,66 @@ namespace {
 constexpr int kMaxRanks = 4;
 constexpr int kBlocks = 64;
 constexpr int kThreads = 256;
+constexpr size_t kMaxDoubleBufferedBytes = 2 * 1024 * 1024;
+constexpr char kKfdNodes[] = "/sys/class/kfd/kfd/topology/nodes";
+
+int kfd_node(int device)
+{
+    char address[32];
+    unsigned domain, bus, slot, function;
+    if (hipDeviceGetPCIBusId(address, sizeof(address), device) != hipSuccess ||
+        std::sscanf(address, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4)
+        return -1;
+    const auto location = (bus << 8) | (slot << 3) | function;
+
+    std::unique_ptr<DIR, int (*)(DIR*)> nodes(opendir(kKfdNodes), closedir);
+    if (!nodes) return -1;
+    while (const dirent* d = readdir(nodes.get())) {
+        if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+        const auto path = std::string(kKfdNodes) + '/' + d->d_name + "/properties";
+        std::ifstream props(path);
+        int64_t node_domain = -1, node_location = -1, target = -1, value;
+        for (std::string key; props >> key >> value;) {
+            if (key == "domain") node_domain = value;
+            else if (key == "location_id") node_location = value;
+            else if (key == "gfx_target_version") target = value;
+        }
+        if (target == 90010 && node_domain == domain && node_location == location)
+            return std::atoi(d->d_name);
+    }
+    return -1;
+}
+
+int mi250_oam_peer(int from)
+{
+    constexpr int kXgmi = 11;                     // KFD_IO_LINK_TYPE_XGMI
+    constexpr int kOamBandwidthMBps = 200000;     // MI250 direct link between sibling GCDs
+    const auto path = std::string(kKfdNodes) + '/' + std::to_string(from) + "/io_links";
+    std::unique_ptr<DIR, int (*)(DIR*)> links(opendir(path.c_str()), closedir);
+    if (!links) return -1;
+    int peer = -1;
+    while (const dirent* d = readdir(links.get())) {
+        if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+        std::ifstream props(path + '/' + d->d_name + "/properties");
+        int kind = -1, source = -1, to = -1, bandwidth = -1, value;
+        for (std::string key; props >> key >> value;) {
+            if (key == "type") kind = value;
+            else if (key == "node_from") source = value;
+            else if (key == "node_to") to = value;
+            else if (key == "max_bandwidth") bandwidth = value;
+        }
+        if (kind != kXgmi || source != from || to < 0 || bandwidth < kOamBandwidthMBps) continue;
+        if (bandwidth != kOamBandwidthMBps || peer >= 0) return -1;
+        peer = to;
+    }
+    return peer;
+}
+
+bool mi250_same_oam(int device_a, int device_b)
+{
+    const int a = kfd_node(device_a), b = kfd_node(device_b);
+    return a >= 0 && b >= 0 && a != b && mi250_oam_peer(a) == b && mi250_oam_peer(b) == a;
+}
 
 struct Mailbox {
     unsigned ready[kBlocks];
@@ -67,30 +130,54 @@ __device__ void exchange(const Peers& peers, int rank, int world, bool done)
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
 
-template <typename T, bool Reduce>
+template <typename T, bool Reduce, bool SameOam>
 __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
-                           int64_t n, int64_t row, int64_t x_pitch, int64_t y_pitch)
+                           int64_t n, int64_t row, int64_t x_pitch, int64_t y_pitch,
+                           size_t slot_stride)
 {
-    T* stage = static_cast<T*>(peers.rank[rank].staging);
+    __shared__ unsigned ticket;
+    size_t stage_off = 0;
+    if constexpr (SameOam) {
+        if (threadIdx.x == 0)
+            ticket = __hip_atomic_load(peers.rank[rank].mailbox->ready + blockIdx.x, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+        __syncthreads();
+        stage_off = (ticket & 1u) * slot_stride;
+    }
+    T* stage = static_cast<T*>(peers.rank[rank].staging) + stage_off;
     const int64_t first = blockIdx.x * kThreads + threadIdx.x;
     constexpr int stride = kBlocks * kThreads;
     for (int64_t i = first; i < n; i += stride)
         stage[i] = x[Reduce ? i : (i / row) * x_pitch + i % row];
-    exchange(peers, rank, world, false);
+    if constexpr (SameOam) {
+        // Before overwriting slot t % 2, this rank has already observed t-1 from its peer.
+        // Posting t-1 requires that peer to finish reading t-2, by per-rank launch ordering.
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __hip_atomic_store(peers.rank[rank].mailbox->ready + blockIdx.x, ticket,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            await(peers.rank[1 - rank].mailbox->ready + blockIdx.x, ticket);
+        }
+        __syncthreads();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    } else {
+        exchange(peers, rank, world, false);
+    }
 
     for (int64_t i = first; i < n; i += stride) {
         if constexpr (Reduce) {
             float sum = 0.0f;
-            for (int r = 0; r < world; ++r)
-                sum += bf16_to_f32(static_cast<const T*>(peers.rank[r].staging)[i]);
+            for (int r = 0; r < (SameOam ? 2 : world); ++r)
+                sum += bf16_to_f32(static_cast<const T*>(peers.rank[r].staging)[stage_off + i]);
             y[i] = f32_to_bf16(sum);
         } else {
             const int64_t dst = (i / row) * y_pitch + i % row;
-            for (int r = 0; r < world; ++r)
-                y[dst + r * row] = static_cast<const T*>(peers.rank[r].staging)[i];
+            for (int r = 0; r < (SameOam ? 2 : world); ++r)
+                y[dst + r * row] = static_cast<const T*>(peers.rank[r].staging)[stage_off + i];
         }
     }
-    exchange(peers, rank, world, true);
+    if constexpr (!SameOam) exchange(peers, rank, world, true);
 }
 
 struct Group {
@@ -115,12 +202,16 @@ struct Group {
     {
         std::unique_lock<std::mutex> lock(mu);
         if (status != RAD_OK) return status;
-        if (devices[rank] == device) return RAD_OK;
+        if (devices[rank] == device) return wait_for(lock, ready);
         if (devices[rank] != -1) return RAD_E_INVAL;
         devices[rank] = device;
+        if (++joined == world && !host && world == 2 && bytes <= kMaxDoubleBufferedBytes)
+            same_oam = mi250_same_oam(devices[0], devices[1]);
+        cv.notify_all();
+        if (wait_for(lock, joined) != RAD_OK) return status;
 
         void* base = nullptr;
-        const size_t total = sizeof(Mailbox) + bytes;
+        const size_t total = sizeof(Mailbox) + (same_oam ? 2 : 1) * bytes;
         if (host) {
             if (hipHostMalloc(&base, total, hipHostMallocCoherent | hipHostMallocMapped |
                              hipHostMallocPortable) == hipSuccess) {
@@ -145,35 +236,44 @@ struct Group {
             return status;
         }
         peers.rank[rank] = { static_cast<Mailbox*>(base), static_cast<Mailbox*>(base) + 1 };
-        ++joined;
-        cv.notify_all();
-        if (!cv.wait_for(lock, std::chrono::seconds(30),
-                         [&] { return joined == world || status != RAD_OK; })) {
-            status = RAD_E_DEVICE;
-            cv.notify_all();
-        }
-        if (status != RAD_OK || host) return status;
 
-        for (int r = 0; r < world; ++r) {
+        for (int r = 0; !host && r < world; ++r) {
             if (devices[r] == device) continue;
             const hipError_t rc = hipDeviceEnablePeerAccess(devices[r], 0);
             if (rc == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
             else if (rc != hipSuccess) {
                 status = RAD_E_DEVICE;
+                cv.notify_all();
                 return status;
             }
         }
-        return RAD_OK;
+        ++ready;
+        cv.notify_all();
+        return wait_for(lock, ready);
     }
 
     const int world;
     const bool host;
     const size_t bytes;
     Peers peers{};
+    bool same_oam = false;
+
+private:
+    int wait_for(std::unique_lock<std::mutex>& lock, const int& count)
+    {
+        if (!cv.wait_for(lock, std::chrono::seconds(30),
+                         [&] { return count == world || status != RAD_OK; })) {
+            status = RAD_E_DEVICE;
+            cv.notify_all();
+        }
+        return status;
+    }
+
     std::array<int, kMaxRanks> devices{-1, -1, -1, -1};
     std::mutex mu;
     std::condition_variable cv;
     int joined = 0;
+    int ready = 0;
     int status = RAD_OK;
 };
 
@@ -233,9 +333,14 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor& x, const RadTens
     if (!cdna_aligned(x.data, sizeof(T)) || !cdna_aligned(y.data, sizeof(T)))
         return CDNA_NO(RAD_E_ALIGN);
     const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
-    CDNA_KLAUNCH(CDNA_KNAME(collective<T, Reduce>), grid, dim3(kThreads), (hipStream_t)stream,
-                 group.peers, a->rank, group.world, static_cast<const T*>(x.data),
-                 static_cast<T*>(y.data), n, row, x_pitch, y_pitch);
+    if (group.same_oam)
+        CDNA_KLAUNCH(CDNA_KNAME(collective<T, Reduce, true>), grid, dim3(kThreads), (hipStream_t)stream,
+                     group.peers, a->rank, group.world, static_cast<const T*>(x.data),
+                     static_cast<T*>(y.data), n, row, x_pitch, y_pitch, group.bytes / sizeof(T));
+    else
+        CDNA_KLAUNCH(CDNA_KNAME(collective<T, Reduce, false>), grid, dim3(kThreads), (hipStream_t)stream,
+                     group.peers, a->rank, group.world, static_cast<const T*>(x.data),
+                     static_cast<T*>(y.data), n, row, x_pitch, y_pitch, 0);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 

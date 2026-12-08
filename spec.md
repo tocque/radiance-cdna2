@@ -6,9 +6,10 @@ the architecture and the kernels. Python appears only in a few offline helpers
 
 Device code belongs to plugins, not to the core. `RAD_WITH_HIP` is `ON | OFF | AUTO`, and a
 host-only build with no device kernels is a supported configuration that exercises everything
-except the device kernels. Eight core kernel libraries are in the tree — six HIP (`libr4d` for
+except the device kernels. Nine core kernel libraries are in the tree — seven HIP (`libr4d` for
 AMD RDNA4, `libhalo` for RDNA 3.5 / Strix Halo WMMA, `libr3d` for RDNA3, `libv20` for Vega 20 /
-MI60, `libcdna` for CDNA1 / MI100, and `libgeneric` as the shared hardware-neutral GPU fallback),
+MI60, `libcdna` for CDNA1 / MI100, `libcdna2` for CDNA2 / MI200, and `libgeneric` as the shared
+hardware-neutral GPU fallback),
 `libavx` in hand-written x86 SIMD, and `libref` in plain C++ — alongside specialized kernel
 plugins under `plugin/` (`glm`, `spechub`).
 
@@ -61,10 +62,10 @@ disjoint cards are supported inside one fleet process (`docs/DISAGG.md`).
 compute units, wave width, LDS, VRAM). Everything that must be written per card is a kernel
 library, a plugin selected per op against declared constraints (§2.1). The shipped device
 libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`), RDNA 3.5 (`libhalo`: `^gfx115`), RDNA 3
-(`libr3d`: `gfx11xx`), Vega 20 (`libv20`: `gfx906`), CDNA1 (`libcdna`: `gfx908`), and the shared
-hardware-neutral GPU fallback (`libgeneric`: `^gfx`), with out-of-tree plugins covering formats
-such as EXL3-V3. A card no installed library covers is refused at startup with the unserved ops
-named (§17).
+(`libr3d`: `gfx11xx`), Vega 20 (`libv20`: `gfx906`), CDNA1 (`libcdna`: `gfx908`),
+CDNA2 (`libcdna2`: `gfx90a`), and the shared hardware-neutral GPU fallback (`libgeneric`: `^gfx`).
+Out-of-tree plugins cover formats such as EXL3-V3. A card no installed library covers is refused
+at startup with the unserved ops named (§17).
 
 ---
 
@@ -1806,6 +1807,7 @@ radiance/
   libr3d/          the RDNA3 (gfx11xx) kernel library
   libv20/          the Vega 20 / MI60 (^gfx906) kernel library (opt-in via RAD_GPU_TARGETS)
   libcdna/         the CDNA1 / MI100 (^gfx908) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
+  libcdna2/        the CDNA2 / MI200 (^gfx90a) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
   libref/          the conventional vocabulary in plain C++: the oracle, an opt-in last resort
   libavx/          the same vocabulary in x86 SIMD, dispatched by CPU feature: the production host
                    kernels, built on every x86-64 build

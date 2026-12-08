@@ -42,6 +42,7 @@ libr3d/           the RDNA3/3.5 (gfx11xx) kernel library
 libhalo/          the RDNA3.5 / Strix Halo (^gfx115) WMMA kernel library
 libv20/           the Vega 20 / MI60 (^gfx906) kernel library (opt-in via RAD_GPU_TARGETS)
 libcdna/          the CDNA1 / MI100 (^gfx908) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
+libcdna2/         the CDNA2 / MI200 (^gfx90a) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
 libavx/           the same vocabulary in x86 SIMD, host domain: the production host kernels,
                   built on every x86-64 build because the engine refuses to serve an op that
                   resolves only to libref (without debug-accept-reference-kernels)

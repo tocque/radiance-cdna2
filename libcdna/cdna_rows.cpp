@@ -1,5 +1,5 @@
-/* cdna_rows.cpp -- the libcdna row table, tuning axes, and plugin entry points for AMD CDNA1/2
- * (gfx908/gfx90a, Wave64). Op schemas are shared via abi/rad_op_schemas.h; hardware-
+/* cdna_rows.cpp -- shared row declarations for the separate CDNA1 and CDNA2 libraries.
+ * Op schemas are shared via abi/rad_op_schemas.h; hardware-
  * neutral GPU ops are delegated to libgeneric (rad_plugin_uses_generic() -> 1).
  *
  * Pure host C++ (no HIP).
@@ -10,9 +10,18 @@
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
 
-#ifndef CDNA_BUILD_TARGET
-#define CDNA_BUILD_TARGET "gfx908"
-#define CDNA_HAS_GFX908 1
+#ifdef RAD_CDNA2
+static constexpr char kPluginName[] = "libcdna2";
+static constexpr char kPluginDescription[] =
+    "AMD CDNA2 (gfx90a) Wave64 kernels with native BF16 projection and exact TP2/TP4 collectives";
+static constexpr unsigned long long kGfxTargetVersion = 90010;
+#else
+static constexpr char kPluginName[] = "libcdna";
+static constexpr char kPluginDescription[] =
+    "the AMD CDNA (gfx908, Instinct MI100) Wave64 kernel library: paged/dense/cross attention, "
+    "gated delta net, fp8 and Wave64 Walsh-Hadamard int8 quantisers, MFMA conv2d, and CDNA1 "
+    "MFMA 16x16x16 / dot2 GEMMs across bf16, fp8, i8a8/i8a8h, w4a16/w4a8i8, w2a8, mxfp4 and IQR";
+static constexpr unsigned long long kGfxTargetVersion = 90008;
 #endif
 
 #include <dirent.h>
@@ -192,6 +201,7 @@ static const RadConstraint cGemmQFp8a8Tiled[] = {
     C_GE("M", 17), C_DIV("K", 128), C_GE("N", 1)
 };
 
+#ifdef RAD_CDNA2
 #define CDNA_TP_WIDTHS C_GE("world_size", 2), C_LE("world_size", 4), C_DIV("world_size", 2)
 static const RadConstraint cAllReducePeer[] = {
     C_IN("dtype", "bf16"), CDNA_TP_WIDTHS, C_EQ("exact", 1), C_GE("numel", 1), C_P2P,
@@ -206,6 +216,7 @@ static const RadConstraint cAllGatherHost[] = {
     C_IN("dtype", "f32 u32 i32"), CDNA_TP_WIDTHS, C_GE("numel", 1), C_EQ(RAD_FACT_P2P, 0),
 };
 #undef CDNA_TP_WIDTHS
+#endif
 
 #define CDNA_ATTN_CONSTRAINTS(hd, gqa)                                                         \
     static const RadConstraint cAttnBf16_h##hd##_gqa##gqa[] = {                                \
@@ -358,12 +369,18 @@ static const RadConstraint cLogitRerank[] = { C_GE("R", 1), C_LE("R", 32), C_DIV
 static const RadConstraint cHcBf16[]     = { C_IN("dtype", "bf16"), C_GE("hc", 2) };
 static const RadConstraint cMoeScatter[] = { C_GE("n_expert", 1), C_LE("n_expert", 512) };
 static const RadConstraint cMoeGather[]  = { C_IN("dtype", "bf16") };
+#ifdef RAD_CDNA2
 static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_DIV("K", 8) };
+#endif
 static const RadConstraint cGemvSmallN[] = { C_IN("dtype", "bf16"), C_LE("N", 4), C_DIV("K", 8) };
 static const RadConstraint cRouterGemm[] = { C_IN("dtype", "bf16"), C_LE("n_expert", 512), C_LE("top_k", 32), C_DIV("K", 8) };
 #define CDNA_HC_READ C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("lowrank", 32), C_DIV("n", 16)
+#ifdef RAD_CDNA2
 static const RadConstraint cHcReadBf16[] = { CDNA_HC_READ, C_IN("mix", "bf16") };
 static const RadConstraint cHcReadE4m3[] = { CDNA_HC_READ, C_IN("mix", "e4m3") };
+#else
+static const RadConstraint cHcReadE4m3[] = { CDNA_HC_READ };
+#endif
 #undef CDNA_HC_READ
 static const RadConstraint cMtpEnter[] = { C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("n", 32) };
 static const RadConstraint cMoeW4nl[] = { C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_DIV("K", 128), C_IN("a_order", "token sorted") };
@@ -502,7 +519,11 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDequantI8), NOTUNE,
       nullptr, nullptr, cdna_rad_dequant, nullptr, nullptr, nullptr, cdna_shape_dequant },
     { "gemm_nt_bf16_m16", "gemm_nt", "gemm",
+#if defined(RAD_CDNA2)
+      "a[M,K] @ b[N,K]^T via direct BF16 Wave64 GEMV or native BF16 MFMA",
+#else
       "a[M,K] @ b[N,K]^T at decode/verify heights (M <= 16) via Wave64 dot2_f32_f16",
+#endif
       "M <= 16, K a multiple of 8; activations staged in LDS, weights streamed",
       "bf16 a, b and y, fp32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
@@ -523,7 +544,11 @@ static const RadKernelInfo kKernels[] = {
       ROW(cGemmNTTiled), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_bf16_tiled, nullptr, nullptr, nullptr, cdna_shape_gemm_nt },
     { "gemm_nt_bias_bf16", "gemm_nt_bias", "gemm",
-      "y = res + act(a @ b^T + bias) via CDNA1 MFMA 16x16x16bf16_1k 64x64 tiled GEMM",
+#if defined(RAD_CDNA2)
+      "y = res + act(a @ b^T + bias) via native BF16 16x16x16 MFMA",
+#else
+      "y = res + act(a @ b^T + bias) via CDNA1 MFMA 16x16x8bf16 64x64 tiled GEMM",
+#endif
       "any M, N, K; optional gelu/gelu_tanh/lrelu/lrelu001/mish/sigmoid and residual add",
       "bf16 a, b, res and y, bf16 or f32 bias, fp32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
@@ -538,7 +563,11 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_attn_dense, nullptr, nullptr, nullptr, cdna_shape_attn_dense },
     { "logits_gemm_bf16", "logits_gemm", "vocab",
       "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T in f32",
+#if defined(RAD_CDNA2)
+      "plain bf16 uses direct Wave64 GEMV or native BF16 MFMA; also supports block/row-scaled E4M3 or int8 heads",
+#else
       "M <= 16 skinny Wave64 dot2, M > 16 128x128 LDS tiled; supports plain bf16 and block/row-scaled E4M3 or int8 heads",
+#endif
       "bf16 x, bf16 or joined E4M3/int8 lm_head, f32 logits",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
       ROW(cLogitsGemm), tImpl2, NELEM(tImpl2), impl_tune_valid,
@@ -844,11 +873,13 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRouterGemm), NOTUNE,
       nullptr, nullptr, cdna_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr },
 
+#ifdef RAD_CDNA2
     { "hc_read_bf16", "hc_read", "norm",
       "Grouped RMSNorm, low-rank mixing and injection gates using BF16 projection weights",
       "hc <= 8, lowrank a multiple of 32, n a multiple of 16", "bf16 stream, weights and output",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cHcReadBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_hc_read, cdna_rad_hc_read_scratch, nullptr, nullptr, nullptr, nullptr },
+#endif
 
     { "hc_read_e4m3", "hc_read", "norm",
       "gated residual read: grouped norm, low-rank E4M3 gate, stream mix, inject gates, and the "
@@ -859,11 +890,13 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_hc_read, cdna_rad_hc_read_scratch,
       cdna_layout_hc_mix, cdna_relayout_hc_mix, nullptr, cdna_unrelayout_hc_mix },
 
+#ifdef RAD_CDNA2
     { "hc_write_read_bf16", "hc_write_read", "norm",
       "Write the preceding connection before reading with BF16 projection weights",
       "hc_read_bf16's geometry", "bf16 stream, weights, injection gains and output",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cHcReadBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_hc_write_read, cdna_rad_hc_read_scratch, nullptr, nullptr, nullptr, nullptr },
+#endif
 
     { "hc_write_read_e4m3", "hc_write_read", "norm",
       "the previous connection's write (h[s] += inj_prev[s] * x), then hc_read of the updated h",
@@ -881,10 +914,12 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_mtp_enter, cdna_rad_mtp_enter_scratch,
       cdna_layout_mtp_fc, cdna_relayout_mtp_fc, nullptr, cdna_unrelayout_mtp_fc },
 
+#ifdef RAD_CDNA2
     { "moe_gemm_bf16", "moe_gemm", "moe", "Grouped MFMA over expert-sorted runs",
       "K a multiple of 8, 16 sorted rows per tile", "bf16 x and weights, f32 accumulation, bf16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeGemmBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_bf16, nullptr, nullptr, nullptr, nullptr },
+#endif
 
     { "moe_gemm_w4nl_i8", "moe_gemm_q", "moe",
       "grouped GEMM over the expert-sorted rows: Hadamard-rotated u4 codebook experts (E4M3 scale "
@@ -895,6 +930,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_moe_gemm_w4nl, cdna_rad_moe_gemm_w4nl_scratch,
       cdna_layout_moe_cb, cdna_relayout_moe_cb, nullptr, cdna_unrelayout_moe_cb },
 
+#ifdef RAD_CDNA2
     { "cdna_all_reduce_bf16", "all_reduce", "ar", "Exact BF16 peer reduction in FP32 rank order",
       "world_size=2 or 4, P2P", "bf16 x inout or x -> y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAllReducePeer), NOTUNE,
@@ -911,6 +947,7 @@ static const RadKernelInfo kKernels[] = {
       "world_size=2 or 4", "flat or row-interleaved x -> y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cAllGatherHost), NOTUNE,
       cdna_collective_host_init, cdna_collective_fini, cdna_rad_all_gather, nullptr, nullptr, nullptr, nullptr },
+#endif
 };
 
 #undef CDNA_ATTN_ROWS
@@ -950,25 +987,28 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i)
 extern "C" int rad_kernel_concurrent(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
-    if (!k || k->init == cdna_collective_init || k->init == cdna_collective_host_init) return 0;
+    if (!k) return 0;
+#ifdef RAD_CDNA2
+    if (k->init == cdna_collective_init || k->init == cdna_collective_host_init) return 0;
+#endif
     /* lora_*: ordered behind the GEMM whose y they update, out of the overlap analysis. */
     if (std::strncmp(k->name, "lora_", 5) == 0) return 0;
     return k->scratch == nullptr;
 }
 
+#ifdef RAD_CDNA2
 extern "C" int rad_kernel_collective(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
     return k && (k->init == cdna_collective_init || k->init == cdna_collective_host_init);
 }
+#endif
 
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
-    "libcdna",
+    kPluginName,
     "0.1.0",
-    "the AMD CDNA1/2 (gfx908/gfx90a) Wave64 kernel library: paged/dense/cross attention, "
-    "gated delta net, fp8 and Wave64 Walsh-Hadamard int8 quantisers, MFMA conv2d, and "
-    "MFMA 16x16x16 / dot2 GEMMs across bf16, fp8, i8a8/i8a8h, w4a16/w4a8i8, w2a8, mxfp4 and IQR",
+    kPluginDescription,
     CDNA_BUILD_TARGET,
 };
 
@@ -993,12 +1033,7 @@ extern "C" int rad_plugin_open(void)
         while (std::fgets(line, sizeof(line), f)) {
             unsigned long long v = 0;
             if (std::sscanf(line, "gfx_target_version %llu", &v) == 1) {
-#ifdef CDNA_HAS_GFX908
-                if (v == 90008ull) found = true;
-#endif
-#ifdef CDNA_HAS_GFX90A
-                if (v == 90010ull) found = true;
-#endif
+                found = v == kGfxTargetVersion;
                 break;
             }
         }

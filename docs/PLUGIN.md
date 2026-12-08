@@ -9,8 +9,8 @@ links nothing of radiance's:
 
 A plugin is compiled against the installed `abi/` headers alone, so a third party can ship one
 without building the engine. The in-tree plugins (libgeneric, libr4d, libhalo, libr3d, libv20,
-libcdna, libref, libavx, libquant, every architecture, and the plugins under `plugin/`: spechub and
-glm) use the same interface: each is built with `rad_add_plugin`, builds on
+libcdna, libcdna2, libref, libavx, libquant, every architecture, and the plugins under `plugin/`:
+spechub and glm) use the same interface: each is built with `rad_add_plugin`, builds on
 its own against an installed radiance, and is found and ranked by what it declares, never by its
 name. `ctest -L oot` (`tests/oot_plugins.sh`) rebuilds them out of tree against an installed prefix
 (the device library, libr4d, only when given a HIP compiler) and requires the

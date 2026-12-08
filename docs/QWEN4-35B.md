@@ -6,25 +6,28 @@ Qwen’s Python encoder distinguishes literal user text from protocol markers. F
 
 ## BF16 text serving on CDNA2
 
-Build `libcdna` for `gfx90a` and export the BF16 checkpoint to a `.rad` container. The export joins
+Build `libcdna2` for `gfx90a` and export the BF16 checkpoint to a `.rad` container. The export joins
 the checkpoint's n-gram shards into the contiguous table Radiance can keep in host memory.
 
 ```sh
 cmake -S . -B build-cdna -G Ninja -DRAD_GPU_TARGETS=gfx90a -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cdna --target radiance rad-convert libcdna libgeneric libavx libref libquant qwen4exp_fp8
+cmake --build build-cdna --target radiance rad-convert libcdna2 libgeneric libavx libref libquant qwen4exp_fp8
 export RADIANCE_HOME="$PWD/build-cdna/radiance_home"
 build-cdna/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 0 \
-    --max-ctx 2048 --max-tok 128 --kernels libcdna:libavx:libref \
+    --max-ctx 2048 --max-tok 128 --kernels libcdna2:libavx:libref \
     -o "$PWD/qwen4-35b-a3b-bf16.rad"
 ```
 
 Use this configuration for a text smoke test with two visible `gfx90a` devices. For TP4, expose
-four and change `tp` to `4`. The exact wire preserves BF16 payloads. With `ngram-placement` left
-at `auto`, Radiance tries VRAM, pinned host RAM, and a host gather from the file in that order.
+four and change `tp` to `4`. On MI250, select both GCDs on the same module for TP2.
+`libcdna2` uses the local xGMI link for its TP2 BF16 all-reduce when both GCDs are visible and peer
+access is available. TP4 uses rank-ordered exact reduction over peer links when available.
+With `ngram-placement: auto`, Radiance tries VRAM, pinned host RAM, and a host gather from the
+file in that order.
 
 ```yaml
 server:
-  kernels: libcdna:libavx:libref
+  kernels: libcdna2:libavx:libref
 models:
   qwen4:
     model: ./qwen4-35b-a3b-bf16.rad

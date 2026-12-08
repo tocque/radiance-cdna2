@@ -1,5 +1,5 @@
 /* cdna_vocab_bf16.hip -- the lm_head projection (`logits_gemm`) and the same tiling under
- * `gemm_nt` at prefill sizes, for AMD CDNA (gfx908, Instinct MI100, Wave64).
+ * `gemm_nt` at prefill sizes, for Wave64 CDNA and CDNA2 GPUs.
  *
  *   y[M,N] = x[M,K] @ w[N,K]^T, f32 accumulate, k ascending.
  *
@@ -20,13 +20,16 @@
 #include "cdna_tiling.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
+#if defined(RAD_CDNA2)
+#include "cdna2_small_bf16.h"
+#endif
 #include "rad_planes.h"
 
 namespace {
 
 constexpr int kBlockThreads = 256;
 constexpr int kKC           = 32;                      /* codes a tile step */
-constexpr int kSkinnyArmMax = 8;                       /* above it the MFMA arm is faster (M=16: 4.4 vs ~3.5 ms on a 248K head) */
+constexpr int kSkinnyArmMax = 8;                       /* above it use the LDS-tiled kernel */
 constexpr int kChunkK       = 128;                     /* the decode arm's activation chunk */
 
 #if defined(__has_builtin)
@@ -220,26 +223,32 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
             }
         }
     };
+#if !defined(RAD_CDNA2)
     uint32_t ea[NAC], eb[2];                           /* plain head: row exponent maxima, see erange_bad */
 #pragma unroll
     for (int i = 0; i < NAC; ++i) ea[i] = 0u;
     eb[0] = eb[1] = 0u;
+#endif
     auto sstore = [&](auto f16c) {
         constexpr bool F16 = decltype(f16c)::value;     /* stage f16 (WQ always does) */
 #pragma unroll
         for (int i = 0; i < NAC; ++i) {
             const int idx = i * kBlockThreads + tid;
+#if !defined(RAD_CDNA2)
             if (!WQ && F16) ea[i] = emax8(ea[i], ra[i]);
+#endif
             if (idx < BM * 4) *(uint4*)&sA[(idx >> 2) * LP + (((idx & 3) ^ ((idx >> 2) & 3)) * 8)] = F16 ? widen8(ra[i]) : ra[i];
         }
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int idx = i * kBlockThreads + tid;
             uint4 st = rb[i];
+#if !defined(RAD_CDNA2)
             if (!WQ && F16) {
                 eb[i] = emax8(eb[i], rb[i]);
                 st = widen8(rb[i]);
             }
+#endif
             if (WQ) {
                 uint32_t w[4];
                 codes8_to_f16x4<ALU>(make_uint2(rb[i].x, rb[i].y), h.cdt, tbl, w);
@@ -286,12 +295,19 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
                         acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.z, af.w)),
                                                __builtin_bit_cast(v4half, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
                     } else {
+#if defined(RAD_CDNA2)
+                        acc[tm][tn] = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(af.x, af.y)),
+                                                       __builtin_bit_cast(cdna2_bf16x4, make_uint2(bf[tn].x, bf[tn].y)), acc[tm][tn]);
+                        acc[tm][tn] = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(af.z, af.w)),
+                                                       __builtin_bit_cast(cdna2_bf16x4, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
+#else
                         const uint32_t av[4] = { af.x, af.y, af.z, af.w };
                         const uint32_t bv[4] = { bf[tn].x, bf[tn].y, bf[tn].z, bf[tn].w };
 #pragma unroll
                         for (int s4 = 0; s4 < 4; ++s4)
                             acc[tm][tn] = mfma_bf16(__builtin_bit_cast(v2short, av[s4]),
                                                     __builtin_bit_cast(v2short, bv[s4]), acc[tm][tn]);
+#endif
                     }
                 }
             }
@@ -307,6 +323,9 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
     if (WQ) {
         run(std::true_type{});
     } else {
+#if defined(RAD_CDNA2)
+        run(std::false_type{});
+#else
         /* A plain bf16 head runs the f16 MFMA (twice the bf16 rate on CDNA1) on operands converted
          * exactly, and redoes the block with the bf16 MFMA when a row it read is out of f16's
          * exact range (erange_bad). The four lanes of a row (tid & 3) hold its K slices. */
@@ -320,6 +339,7 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
             bad |= erange_bad(m);
         }
         if (__syncthreads_or(bad)) run(std::false_type{});
+#endif
     }
 
     /* Row pointers once a lane, each element a uniform offset from them; f32_to_bf16_nb. */
@@ -497,6 +517,12 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
         if (!h.joined_base && (!h.codes || !h.scale)) return -1;
     }
 
+#if defined(RAD_CDNA2)
+    if (!wq && M <= kSkinnyArmMax) {
+        cdna2_small_bf16<YF32>(x, w, y, M, N, K, x_ld, y_ld, nt != 0, s);
+        return hipGetLastError() == hipSuccess ? 0 : -4;
+    }
+#endif
     if (M <= kSkinnyArmMax) {
 #define CDNA_SKINNY(MTV, NTV, WQV, ALUV)                                                         \
     do {                                                                                         \

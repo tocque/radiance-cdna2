@@ -9,8 +9,8 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 - **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
 - **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
 - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
-- **AMD CDNA1** (`gfx908`, Instinct MI100) and **CDNA2** (`gfx90a`, Instinct MI200): `libcdna`, built
-  with `-DRAD_GPU_TARGETS=gfx908` or `-DRAD_GPU_TARGETS=gfx90a`.
+- **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
+- **AMD CDNA2** (`gfx90a`, Instinct MI200): `libcdna2`, built with `-DRAD_GPU_TARGETS=gfx90a`.
 - **Shared GPU fallback**: `libgeneric` supplies hardware-neutral HIP kernels behind every GPU kernel library.
 - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) serves every model without a GPU.
 

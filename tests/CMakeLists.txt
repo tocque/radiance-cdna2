@@ -732,17 +732,18 @@ if(RAD_HIP_FOUND AND TARGET r4d_selftest)
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
 endif()
 
-# cdna_selftest checks libcdna's row table (constraints, priorities, shape hooks) and diffs every
+# cdna_selftest checks each CDNA library's row table (constraints, priorities, shape hooks) and diffs every
 # schema it declares against libref's, slot for slot, so an op whose schema moves upstream is caught
 # here rather than at load. Host only; milliseconds.
-if(RAD_HIP_FOUND AND TARGET cdna_selftest)
-  add_test(NAME cdna_selftest
-           COMMAND cdna_selftest ${RAD_PLUGIN_OUT}/kernels/libcdna.so)
-  set_tests_properties(cdna_selftest PROPERTIES
-    LABELS "fast;unit"
-    TIMEOUT ${RAD_TEST_TIMEOUT}
-    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
-endif()
+foreach(cdna IN ITEMS cdna cdna2)
+  if(RAD_HIP_FOUND AND TARGET lib${cdna})
+    add_test(NAME ${cdna}_selftest COMMAND cdna_selftest ${RAD_PLUGIN_OUT}/kernels/lib${cdna}.so)
+    set_tests_properties(${cdna}_selftest PROPERTIES
+      LABELS "fast;unit"
+      TIMEOUT ${RAD_TEST_TIMEOUT}
+      ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+  endif()
+endforeach()
 
 # libcdna's runtime-LoRA rows on a gfx908 card (tests/cdna_lora_device_test.cpp): lora_cases.h's
 # matrix against double sums and libref's bytes, and lora_expand_mm against double sums. rad-kbench
@@ -1218,7 +1219,7 @@ if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
   set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}"
                   "PATH=${RAD_OOT_ROCM}/bin:${RAD_OOT_ROCM}/lib/llvm/bin:$ENV{PATH}")
 endif()
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libcdna))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libcdna OR TARGET libcdna2))
   string(REPLACE ";" "\\;" RAD_OOT_ALL_ARCH "${RAD_GPU_TARGETS}")
   set(RAD_OOT_COMPILER "${CMAKE_HIP_COMPILER}")
   set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")

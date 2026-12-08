@@ -1,5 +1,5 @@
-/* cdna_gemm_bf16.hip -- skinny bf16/f16 GEMM (`gemm_nt`, M <= 16) and f32 GEMM (`gemm_nt_f32`)
- * for AMD CDNA (gfx908, Instinct MI100, Wave64).
+/* cdna_gemm_bf16.hip -- skinny bf16/f16 GEMM, fused BF16 GEMM and f32 GEMM
+ * for Wave64 CDNA and CDNA2 GPUs.
  */
 
 #include <hip/hip_runtime.h>
@@ -13,6 +13,9 @@
 #include "cdna_tiling.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
+#if defined(RAD_CDNA2)
+#include "cdna2_small_bf16.h"
+#endif
 
 namespace {
 
@@ -171,7 +174,7 @@ gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict_
     }
 }
 
-/* ---- gemm_nt_bias: CDNA1 MFMA 16x16x8bf16 64x64 tiled GEMM with bias + act + res epilogue --- */
+/* ---- gemm_nt_bias: 64x64 tiled BF16 GEMM with bias + act + res epilogue --- */
 __device__ __forceinline__ float nb_act_eval(int act, float t)
 {
     if (act == 3) return t < 0.0f ? __fmul_rn(0.2f, t) : t;   /* lrelu (ESRGAN's 0.2) */
@@ -240,34 +243,47 @@ gemm_nt_bias_mfma_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
         for (int tn = 0; tn < 2; ++tn)
             acc[tm][tn] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int k0 = 0; k0 < K; k0 += 8) {
-        const int k = k0 + 2 * g;
-        v2short af[2], bf[2];
+#if defined(RAD_CDNA2)
+    using Fragment = cdna2_bf16x4;
+    constexpr int kPerLane = 4;
+#else
+    using Fragment = v2short;
+    constexpr int kPerLane = 2;
+#endif
+    for (int k0 = 0; k0 < K; k0 += 4 * kPerLane) {
+        const int k = k0 + kPerLane * g;
+        Fragment af[2], bf[2];
 #pragma unroll
         for (int tm = 0; tm < 2; ++tm) {
             const int m_a = m0 + tm * 16 + r;
-            uint16_t tmp[2] = {0, 0};
+            uint16_t tmp[kPerLane]{};
             if (m_a < M) {
-                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int j = 0; j < kPerLane; ++j)
                     if (k + j < K) tmp[j] = A[(long long)m_a * lda + k + j];
             }
-            __builtin_memcpy(&af[tm], tmp, 4);
+            __builtin_memcpy(&af[tm], tmp, sizeof(Fragment));
         }
 #pragma unroll
         for (int tn = 0; tn < 2; ++tn) {
             const int n_b = n0 + tn * 16 + r;
-            uint16_t tmp[2] = {0, 0};
+            uint16_t tmp[kPerLane]{};
             if (n_b < N) {
-                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int j = 0; j < kPerLane; ++j)
                     if (k + j < K) tmp[j] = W[(long long)n_b * ldw + k + j];
             }
-            __builtin_memcpy(&bf[tn], tmp, 4);
+            __builtin_memcpy(&bf[tn], tmp, sizeof(Fragment));
         }
 #pragma unroll
         for (int tm = 0; tm < 2; ++tm)
 #pragma unroll
             for (int tn = 0; tn < 2; ++tn)
+#if defined(RAD_CDNA2)
+                acc[tm][tn] = cdna2_mfma_bf16(af[tm], bf[tn], acc[tm][tn]);
+#else
                 acc[tm][tn] = mfma_bf16(af[tm], bf[tn], acc[tm][tn]);
+#endif
     }
 
     nb_with_act(act, [&](auto actc) {
@@ -349,11 +365,13 @@ gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
             rb[i] = (n < N && k < K) ? *(const uint4*)(W + (long long)n * ldw + k) : make_uint4(0u, 0u, 0u, 0u);
         }
     };
+#if !defined(RAD_CDNA2)
     uint32_t ea[NA], eb[NB];                           /* row exponent maxima (erange_bad) */
 #pragma unroll
     for (int i = 0; i < NA; ++i) ea[i] = 0u;
 #pragma unroll
     for (int i = 0; i < NB; ++i) eb[i] = 0u;
+#endif
     auto sstore = [&](auto f16c) {
         constexpr bool F16 = decltype(f16c)::value;
 #pragma unroll
@@ -361,10 +379,14 @@ gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
             const int idx = i * 256 + tid;
             const int o = (idx / CH) * kT128LP + (((idx % CH) ^ ((idx / CH) & 3)) * 8);
             if (i < NA) {
+#if !defined(RAD_CDNA2)
                 if (F16) ea[i] = emax8(ea[i], ra[i]);
+#endif
                 *(uint4*)&sA[o] = F16 ? bf16x8_to_f16x8(ra[i]) : ra[i];
             }
+#if !defined(RAD_CDNA2)
             if (F16) eb[i] = emax8(eb[i], rb[i]);
+#endif
             *(uint4*)&sB[o] = F16 ? bf16x8_to_f16x8(rb[i]) : rb[i];
         }
     };
@@ -400,12 +422,19 @@ gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
                             acc[tm][tn] = mfma_f16(__builtin_bit_cast(v4half, make_uint2(af.z, af.w)),
                                                    __builtin_bit_cast(v4half, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
                         } else {
+#if defined(RAD_CDNA2)
+                            acc[tm][tn] = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(af.x, af.y)),
+                                                           __builtin_bit_cast(cdna2_bf16x4, make_uint2(bf[tn].x, bf[tn].y)), acc[tm][tn]);
+                            acc[tm][tn] = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(af.z, af.w)),
+                                                           __builtin_bit_cast(cdna2_bf16x4, make_uint2(bf[tn].z, bf[tn].w)), acc[tm][tn]);
+#else
                             const uint32_t av[4] = { af.x, af.y, af.z, af.w };
                             const uint32_t bv[4] = { bf[tn].x, bf[tn].y, bf[tn].z, bf[tn].w };
 #pragma unroll
                             for (int s4 = 0; s4 < 4; ++s4)
                                 acc[tm][tn] = mfma_bf16(__builtin_bit_cast(v2short, av[s4]),
                                                         __builtin_bit_cast(v2short, bv[s4]), acc[tm][tn]);
+#endif
                         }
                     }
                 }
@@ -416,6 +445,9 @@ gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
         }
         __builtin_amdgcn_s_setprio(0);
     };
+#if defined(RAD_CDNA2)
+    run(std::false_type{});
+#else
     /* f16 MFMA on exactly converted operands, the bf16 MFMA again for a block with a row out of
      * f16's exact range (cdna_common.h). The four lanes of a row (tid & 3) hold its K slices. */
     run(std::true_type{});
@@ -428,6 +460,7 @@ gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
         bad |= erange_bad(m);
     }
     if (__syncthreads_or(bad)) run(std::false_type{});
+#endif
 
     nb_with_act(act, [&](auto actc) {
         constexpr int ACT = decltype(actc)::value;
@@ -492,6 +525,16 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     const int nt  = cfg.nt ? 1 : 0;
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
+#if defined(RAD_CDNA2)
+    // Narrow decode and verify keep one workgroup per output channel to expose
+    // enough parallelism. The BF16 row-split kernel widens directly to FP32 for FMA.
+    if (!f16 && N >= 512) {
+        cdna2_small_bf16<false>(static_cast<const uint16_t*>(cdna_p(A)),
+                               static_cast<const uint16_t*>(cdna_p(B)), cdna_p(Y),
+                               (int)M, (int)N, (int)K, a_ld, y_ld, nt != 0, s);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+#endif
     if (N < 512) {
 #define LAUNCH_RS(MTV)                                                                       \
     do {                                                                                     \

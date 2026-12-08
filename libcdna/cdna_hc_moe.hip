@@ -1,5 +1,5 @@
 /* cdna_hc_moe.hip -- Qwen4's wide residual stream and MoE routing glue, and the QSA block scores,
- * for AMD CDNA1 (gfx908, Instinct MI100, Wave64).
+ * for AMD CDNA Wave64. CDNA2 additionally projects plain BF16 experts.
  *
  *   hc_enter     h[r, s, :] = x[r, :] for each of the hc streams
  *   hc_write     h[r, s, :] += inj[r, s] * y[r, :]                   (in place)
@@ -21,6 +21,9 @@
 #include "cdna_common.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
+#if defined(RAD_CDNA2)
+#include "cdna2_mfma.h"
+#endif
 
 namespace {
 
@@ -215,7 +218,50 @@ moe_gather_kernel(const uint16_t* __restrict__ ye, long long ye_ld, const void* 
     Y[(long long)t * y_ld + c] = out;
 }
 
-/* One MFMA tile starts every 16 rows within an expert's run. We read the
+#if defined(RAD_CDNA2)
+__device__ __forceinline__ int moe_expert_at(int slot, const int32_t* offsets, int experts)
+{
+    int expert = 0, end = experts;
+    while (end - expert > 1) {
+        const int mid = (expert + end) / 2;
+        if (offsets[mid] <= slot) expert = mid;
+        else end = mid;
+    }
+    return expert;
+}
+
+__device__ __forceinline__ const uint16_t* moe_weight_at(const void* weights,
+                                                          int64_t stride, int expert)
+{
+    return stride ? static_cast<const uint16_t*>(weights) + expert * stride
+                  : static_cast<const uint16_t* const*>(weights)[expert];
+}
+
+/* Each wave handles one output channel of one routed token. Decode typically sends only one
+ * token to each expert, so the work is distributed over output channels instead of tile rows. */
+__global__ void moe_gemv_bf16_kernel(const uint16_t* a, const void* weights,
+                                     const int32_t* sorted, const int32_t* offsets,
+                                     uint16_t* y, int n, int k, int experts,
+                                     int top_k, bool sorted_input, int64_t a_rows,
+                                     int64_t a_ld, int64_t w_step, int64_t w_ld, int64_t y_ld)
+{
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x & (kWave - 1);
+    const int col = blockIdx.x * 4 + threadIdx.x / kWave;
+    if (col >= n) return;
+
+    float value = 0.0f;
+    if (slot < offsets[experts]) {
+        const int token = sorted[slot];
+        const int64_t row = sorted_input ? slot : (token < 0 ? -1 : token / top_k);
+        const auto* w = moe_weight_at(weights, w_step, moe_expert_at(slot, offsets, experts));
+        if (w && row >= 0 && row < a_rows)
+            value = cdna2_wave_dot_bf16(a + row * a_ld, w + col * w_ld, k, lane);
+    }
+    if (lane == 0) y[(int64_t)slot * y_ld + col] = f32_to_bf16(value);
+}
+
+/* One native BF16 MFMA tile starts every 16 rows within an expert's run. We read the
  * offsets on the GPU, so empty experts never touch their weight pointers. */
 __global__ void moe_gemm_bf16_kernel(const uint16_t* a, const void* weights,
                                      const int32_t* sorted, const int32_t* offsets,
@@ -232,28 +278,24 @@ __global__ void moe_gemm_bf16_kernel(const uint16_t* a, const void* weights,
         return;
     }
 
-    int expert = 0, end = experts;
-    while (end - expert > 1) {
-        const int mid = (expert + end) / 2;
-        if (offsets[mid] <= tile) expert = mid;
-        else end = mid;
-    }
+    const int expert = moe_expert_at(tile, offsets, experts);
     if ((tile - offsets[expert]) % 16 != 0) return;
     const int limit = min(min(tile + 16, offsets[expert + 1]), slots);
-    const auto* w = w_step ? static_cast<const uint16_t*>(weights) + expert * w_step
-                           : static_cast<const uint16_t* const*>(weights)[expert];
+    const auto* w = moe_weight_at(weights, w_step, expert);
 
     const int slot = tile + (lane & 15);
     const int token = slot < limit ? sorted[slot] : -1;
     const int64_t row = sorted_input ? slot : (token < 0 ? -1 : token / top_k);
     const bool active = row >= 0 && row < a_rows && slot < limit;
     v4float acc{};
-    for (int base = 0; base < k; base += 8) {
-        const int j = base + 2 * (lane >> 4);
-        v2short af{}, wf{};
-        if (active) __builtin_memcpy(&af, a + row * a_ld + j, sizeof(af));
-        if (col < n && w) __builtin_memcpy(&wf, w + col * w_ld + j, sizeof(wf));
-        acc = mfma_bf16(af, wf, acc);
+    for (int base = 0; base < k; base += 16) {
+        const int j = base + 4 * (lane >> 4);
+        cdna2_bf16x4 af{}, wf{};
+        if (j < k) {  // K is a multiple of eight, so valid fragments have four elements.
+            if (active) __builtin_memcpy(&af, a + row * a_ld + j, sizeof(af));
+            if (col < n && w) __builtin_memcpy(&wf, w + col * w_ld + j, sizeof(wf));
+        }
+        acc = cdna2_mfma_bf16(af, wf, acc);
     }
     if (col < n) {
         for (int i = 0; i < 4; ++i) {
@@ -262,6 +304,7 @@ __global__ void moe_gemm_bf16_kernel(const uint16_t* a, const void* weights,
         }
     }
 }
+#endif
 
 /* ------------------------------------------------------------------ qsa_score
  *
@@ -690,6 +733,7 @@ extern "C" int cdna_rad_moe_gather(const RadArgs* a, RadStream s)
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
+#if defined(RAD_CDNA2)
 extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
 {
     const RadTensor* x = cdna_opt(a, 0);
@@ -725,13 +769,22 @@ extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
         cdna_numel(sorted) < slots || cdna_numel(offsets) < experts + 1)
         return CDNA_NO(RAD_E_SHAPE);
 
-    CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(256), (hipStream_t)s,
-                 static_cast<const uint16_t*>(x->data), w->data,
-                 static_cast<const int32_t*>(sorted->data), static_cast<const int32_t*>(offsets->data),
-                 static_cast<uint16_t*>(y->data), (int)slots, (int)n, (int)k, (int)experts,
-                 (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+    auto* src = static_cast<const uint16_t*>(x->data);
+    auto* dst = static_cast<uint16_t*>(y->data);
+    auto* indices = static_cast<const int32_t*>(sorted->data);
+    auto* ranges = static_cast<const int32_t*>(offsets->data);
+    if (slots <= top_k * 4) {
+        CDNA_KLAUNCH(moe_gemv_bf16_kernel, dim3((n + 3) / 4, slots), dim3(4 * kWave), (hipStream_t)s,
+                     src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
+                     sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+    } else {
+        CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(4 * kWave), (hipStream_t)s,
+                     src, w->data, indices, ranges, dst, (int)slots, (int)n, (int)k, (int)experts,
+                     (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
+#endif
 
 extern "C" int cdna_rad_qsa_score(const RadArgs* a, RadStream s)
 {

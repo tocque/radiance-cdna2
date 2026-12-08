@@ -353,9 +353,12 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
   add_subdirectory(libv20)
 endif()
-# libcdna: the AMD CDNA1 (gfx908) and CDNA2 (gfx90a) Wave64 kernel library.
+# The CDNA1 and CDNA2 libraries use separate code objects and plugin catalogues.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
   add_subdirectory(libcdna)
+endif()
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna2/CMakeLists.txt)
+  add_subdirectory(libcdna2)
 endif()
 # libavx: the production host kernels (x86 SIMD, dispatched by CPU feature), built on every x86-64.
 # Not optional: host-placed ops need a kernel other than the oracle (rad_gate_reference_kernels

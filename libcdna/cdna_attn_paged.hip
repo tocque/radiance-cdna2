@@ -21,6 +21,9 @@
 #include "cdna_codecs.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
+#ifdef RAD_CDNA2
+#include "cdna2_mfma.h"
+#endif
 
 namespace {
 
@@ -30,6 +33,42 @@ enum : int {
     kNThreads   = kSubWaves * 32,
     kMaxSplits  = 64
 };
+
+#ifdef RAD_CDNA2
+template <int Kind> constexpr bool kNativeBf16Kv = Kind == 0;
+template <bool Native> using AttnFrag = std::conditional_t<Native, cdna2_bf16x4, v4half>;
+#else
+template <int> constexpr bool kNativeBf16Kv = false;
+template <bool> using AttnFrag = v4half;
+#endif
+
+template <bool Native>
+__device__ __forceinline__ float attn_decode_dot(uint32_t q, uint32_t k, float acc)
+{
+    if constexpr (Native) {
+        acc = __fmaf_rn(bf16_to_f32((uint16_t)q), bf16_to_f32((uint16_t)k), acc);
+        return __fmaf_rn(bf16_to_f32((uint16_t)(q >> 16)), bf16_to_f32((uint16_t)(k >> 16)), acc);
+    } else {
+        return dot2_f16x2(q, k, acc);
+    }
+}
+
+template <bool Native>
+__device__ __forceinline__ float attn_decode_v(uint16_t v)
+{
+    if constexpr (Native) return bf16_to_f32(v);
+    else return f16_to_f32(v);
+}
+
+template <bool Native>
+__device__ __forceinline__ v4float attn_mfma(AttnFrag<Native> a, AttnFrag<Native> b, v4float c)
+{
+#ifdef RAD_CDNA2
+    if constexpr (Native) return cdna2_mfma_bf16(a, b, c);
+    else
+#endif
+    return mfma_f16(a, b, c);
+}
 
 __device__ __forceinline__ float subwave_sum32(float v)
 {
@@ -101,8 +140,9 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
                   float sm_scale, int causal, int window, int ahead, int num_splits, int des_per)
 {
     constexpr int NC = HD / 128;   /* 128 dims per 32-lane subwave (4 dims/lane) */
+    constexpr bool Native = kNativeBf16Kv<KV_KIND>;
 
-    /* Shared memory for 1 page (16 tokens) of K and V for this block's (seq, h_kv), converted to f16x2. */
+    /* CDNA2 keeps plain BF16 K and V as stored. The other paths stage packed FP16 pairs. */
     __shared__ __align__(16) uint32_t sK[kBlockSize][HD / 2];
     __shared__ __align__(16) uint32_t sV[kBlockSize][HD / 2];
 
@@ -182,22 +222,25 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
         }
     }
 
-    /* Load this subwave's query vector into registers, pre-scaled by sm_scale and packed as f16x2
-     * (`qp_f16[NC][2]`) so the inner loop can use `dot2_f16x2` (`v_dot2_f32_f16`). */
-    uint32_t qp_f16[NC][2];
+    /* The FP16 dot path scales Q before packing. On the native BF16 path we scale the FP32 dot. */
+    uint32_t qp_pair[NC][2];
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         const int d0 = c * 128 + hlane * 4;
         if (sw_active && kv_len > 0) {
             const uint16_t* qp = q + (long long)q_tok * q_row_stride + (long long)h_q * HD + d0;
-            const float q0 = bf16_to_f32(qp[0]) * sm_scale;
-            const float q1 = bf16_to_f32(qp[1]) * sm_scale;
-            const float q2 = bf16_to_f32(qp[2]) * sm_scale;
-            const float q3 = bf16_to_f32(qp[3]) * sm_scale;
-            qp_f16[c][0] = f16x2_pack(q0, q1);
-            qp_f16[c][1] = f16x2_pack(q2, q3);
+            if constexpr (Native) {
+                __builtin_memcpy(qp_pair[c], qp, sizeof(qp_pair[c]));
+            } else {
+                const float q0 = bf16_to_f32(qp[0]) * sm_scale;
+                const float q1 = bf16_to_f32(qp[1]) * sm_scale;
+                const float q2 = bf16_to_f32(qp[2]) * sm_scale;
+                const float q3 = bf16_to_f32(qp[3]) * sm_scale;
+                qp_pair[c][0] = f16x2_pack(q0, q1);
+                qp_pair[c][1] = f16x2_pack(q2, q3);
+            }
         } else {
-            qp_f16[c][0] = qp_f16[c][1] = 0u;
+            qp_pair[c][0] = qp_pair[c][1] = 0u;
         }
     }
 
@@ -230,13 +273,16 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
                     const int pair0 = c * 64 + hlane * 2;
-                    dot = dot2_f16x2(qp_f16[c][0], sK[t][pair0],     dot);
-                    dot = dot2_f16x2(qp_f16[c][1], sK[t][pair0 + 1], dot);
+                    dot = attn_decode_dot<Native>(qp_pair[c][0], sK[t][pair0],     dot);
+                    dot = attn_decode_dot<Native>(qp_pair[c][1], sK[t][pair0 + 1], dot);
                 }
                 sc[t] = dot;
             }
 #pragma unroll
-            for (int t = 0; t < kBlockSize; ++t) sc[t] = subwave_sum32(sc[t]);
+            for (int t = 0; t < kBlockSize; ++t) {
+                sc[t] = subwave_sum32(sc[t]);
+                if constexpr (Native) sc[t] *= sm_scale;
+            }
             float m_pg = -INFINITY;
 #pragma unroll
             for (int t = 0; t < kBlockSize; ++t) {
@@ -278,10 +324,10 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
                         const int pair0 = c * 64 + hlane * 2;
                         const uint32_t vp0 = sV[t][pair0];
                         const uint32_t vp1 = sV[t][pair0 + 1];
-                        o_acc[c][0] += pt * f16_to_f32((uint16_t)(vp0 & 0xffffu));
-                        o_acc[c][1] += pt * f16_to_f32((uint16_t)(vp0 >> 16));
-                        o_acc[c][2] += pt * f16_to_f32((uint16_t)(vp1 & 0xffffu));
-                        o_acc[c][3] += pt * f16_to_f32((uint16_t)(vp1 >> 16));
+                        o_acc[c][0] += pt * attn_decode_v<Native>((uint16_t)vp0);
+                        o_acc[c][1] += pt * attn_decode_v<Native>((uint16_t)(vp0 >> 16));
+                        o_acc[c][2] += pt * attn_decode_v<Native>((uint16_t)vp1);
+                        o_acc[c][3] += pt * attn_decode_v<Native>((uint16_t)(vp1 >> 16));
                     }
                 }
             }
@@ -345,7 +391,7 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
                                          (kv_cap - k_base < kBlockSize) ? (kv_cap - k_base) : kBlockSize);
         if (n_keys <= 0) continue;
 
-        /* Cooperatively load K and V for the `n_keys` tokens of `phys_blk` into LDS as f16x2. int8
+        /* Cooperatively load K and V for the `n_keys` tokens of `phys_blk` into LDS as packed pairs. int8
          * rows go four bytes a load (a key row starts 4-byte aligned: 2 HD + 4 bytes a token). */
         for (int idx = tid; idx < kBlockSize * (HD / 2); idx += kNThreads) {
             const int t_in_blk = idx / (HD / 2);
@@ -359,8 +405,8 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
                     const uint16_t* ptr = (const uint16_t*)kv_cache + base;
                     const uint32_t kb = *(const uint32_t*)(ptr + d0);
                     const uint32_t vb = *(const uint32_t*)(ptr + HD + d0);
-                    kp = bf16x2_to_f16x2(kb);
-                    vp = bf16x2_to_f16x2(vb);
+                    kp = Native ? kb : bf16x2_to_f16x2(kb);
+                    vp = Native ? vb : bf16x2_to_f16x2(vb);
                 } else if constexpr (KV_KIND == 1) {
                     const uint8_t* ptr = (const uint8_t*)kv_cache + base;
                     const uint16_t kb = *(const uint16_t*)(ptr + d0);
@@ -422,7 +468,8 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
  *
  * One block a (sequence, kv head, 64 query rows); a row is (query token, head of the kv head's GQA
  * group), rows ordered token-major as in attn_paged_kernel. Four waves of 16 rows each. Pages of
- * 16 keys are staged into LDS as f16, K as [key][dim] and V transposed as [dim][key].
+ * 16 keys are staged into LDS, K as [key][dim] and V transposed as [dim][key].
+ * CDNA2 with plain BF16 KV stages BF16; the other instantiations stage FP16.
  *
  * The products are taken transposed so that every per-row quantity stays in its lane:
  *   S^T = K Q^T     (mfma A = K fragment, B = Q fragment): lane (r, g) holds row r's scores for
@@ -430,10 +477,10 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
  *   O^T += V^T P^T  (A = V^T fragment, B = P fragment): lane (r, g) holds row r's output for dims
  *                   16c + 4g .. 16c + 4g + 3.
  * The S^T tile is already P's B-operand layout, so no shuffle sits between the two MFMAs; a row's
- * max and sum need only the xor-16 / xor-32 exchange across its four lanes. Q (scaled by
- * sm_scale * log2 e, so the softmax runs on exp2) stays in registers. Within each 32-dim block a
- * lane reads dims 8g .. 8g+7 (one 16-byte load) for two MFMA steps: a permutation of the dot
- * product's terms, the same for Q and K. P is rounded to f16 for the PV product. */
+ * max and sum need only the xor-16 / xor-32 exchange across its four lanes. Within each
+ * 32-dim block a lane reads dims 8g .. 8g+7 for two MFMA steps, the same for Q and K.
+ * The FP16 path scales Q before packing. The BF16 path scales the accumulated score.
+ * P is rounded to the MFMA operand type for the PV product. */
 template <int HD, int GQA, int KV_KIND, int PB = kBlockSize>
 __global__ void __launch_bounds__(256)
 attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
@@ -449,14 +496,17 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
                          long long kv_nb0, long long kv_nb1, long long kv_nb2,
                          float sm_scale, int causal, int window, int ahead, int des_per)
 {
+    constexpr bool Native = kNativeBf16Kv<KV_KIND>;
+    using Frag = AttnFrag<Native>;
+    using Elem = std::conditional_t<Native, uint16_t, _Float16>;
     constexpr int KT   = kBlockSize;                 /* keys a step: one page */
     constexpr int KP   = HD + 8;                     /* sK row pitch in halves (16-byte pad) */
     constexpr int VP   = KT + 4;                     /* sVt row pitch in halves */
     constexpr int NJ   = HD / 32;                    /* 32-dim blocks: two S MFMA steps each */
     constexpr int NCH  = HD / 16;                    /* 16-dim output chunks */
     constexpr int ROWS = 64;
-    __shared__ __align__(16) _Float16 sK[KT * KP];
-    __shared__ __align__(16) _Float16 sVt[HD * VP];
+    __shared__ __align__(16) Elem sK[KT * KP];
+    __shared__ __align__(16) Elem sVt[HD * VP];
     __shared__ float s_ks[KT], s_vs[KT];
 
     const int tid  = (int)threadIdx.x;
@@ -507,21 +557,25 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
         }
     }
 
-    /* Q fragments: dims 32j + 8g .. +7, bf16 -> f16 scaled by sm_scale * log2 e. */
+    /* Q fragments: dims 32j + 8g .. +7. Scale the FP32 score for the native BF16 path. */
     const float qscale = sm_scale * 1.44269504088896340736f;
-    v4half qf[NJ][2];
+    Frag qf[NJ][2];
 #pragma unroll
     for (int j = 0; j < NJ; ++j) {
         uint4 raw = make_uint4(0u, 0u, 0u, 0u);
         if (row_ok && kv_len > 0)
             raw = *(const uint4*)(q + (long long)q_tok * q_row_stride + (long long)h_q * HD + 32 * j + 8 * g);
         const uint32_t w4[4] = { raw.x, raw.y, raw.z, raw.w };
+        if constexpr (Native) {
+            __builtin_memcpy(qf[j], &raw, sizeof(raw));
+        } else {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            qf[j][h][0] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h] & 0xffffu)) * qscale);
-            qf[j][h][1] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h] >> 16)) * qscale);
-            qf[j][h][2] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h + 1] & 0xffffu)) * qscale);
-            qf[j][h][3] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h + 1] >> 16)) * qscale);
+            for (int h = 0; h < 2; ++h) {
+                qf[j][h][0] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h] & 0xffffu)) * qscale);
+                qf[j][h][1] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h] >> 16)) * qscale);
+                qf[j][h][2] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h + 1] & 0xffffu)) * qscale);
+                qf[j][h][3] = (_Float16)(bf16_to_f32((uint16_t)(w4[2 * h + 1] >> 16)) * qscale);
+            }
         }
     }
 
@@ -563,45 +617,61 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
         for (int idx = tid; idx < KT * (HD / 8); idx += 256) {
             const int t  = idx / (HD / 8);
             const int d0 = (idx % (HD / 8)) * 8;
-            float kv8[8], vv8[8];
-            if (t < n_keys) {
-                const long long base = key_off<PB>(bt_row, bi, t, kv_nb0, kv_nb2) +
-                                       (long long)h_kv * kv_nb1;
-                if constexpr (KV_KIND == 0) {
-                    const uint16_t* ptr = (const uint16_t*)kv_cache + base;
-                    const uint4 kr = *(const uint4*)(ptr + d0), vr = *(const uint4*)(ptr + HD + d0);
-                    const uint32_t kw[4] = { kr.x, kr.y, kr.z, kr.w }, vw[4] = { vr.x, vr.y, vr.z, vr.w };
+            if constexpr (Native) {
+                uint4 kr{}, vr{};
+                if (t < n_keys) {
+                    const long long base = key_off<PB>(bt_row, bi, t, kv_nb0, kv_nb2) +
+                                           (long long)h_kv * kv_nb1;
+                    const auto* ptr = static_cast<const uint16_t*>(kv_cache) + base;
+                    kr = *reinterpret_cast<const uint4*>(ptr + d0);
+                    vr = *reinterpret_cast<const uint4*>(ptr + HD + d0);
+                }
+                *reinterpret_cast<uint4*>(sK + t * KP + d0) = kr;
+                uint16_t packed[8];
+                __builtin_memcpy(packed, &vr, sizeof(vr));
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        kv8[2 * e] = bf16_to_f32((uint16_t)(kw[e] & 0xffffu)); kv8[2 * e + 1] = bf16_to_f32((uint16_t)(kw[e] >> 16));
-                        vv8[2 * e] = bf16_to_f32((uint16_t)(vw[e] & 0xffffu)); vv8[2 * e + 1] = bf16_to_f32((uint16_t)(vw[e] >> 16));
+                for (int e = 0; e < 8; ++e) sVt[(d0 + e) * VP + t] = packed[e];
+            } else {
+                float kv8[8], vv8[8];
+                if (t < n_keys) {
+                    const long long base = key_off<PB>(bt_row, bi, t, kv_nb0, kv_nb2) +
+                                           (long long)h_kv * kv_nb1;
+                    if constexpr (KV_KIND == 0) {
+                        const uint16_t* ptr = (const uint16_t*)kv_cache + base;
+                        const uint4 kr = *(const uint4*)(ptr + d0), vr = *(const uint4*)(ptr + HD + d0);
+                        const uint32_t kw[4] = { kr.x, kr.y, kr.z, kr.w }, vw[4] = { vr.x, vr.y, vr.z, vr.w };
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            kv8[2 * e] = bf16_to_f32((uint16_t)(kw[e] & 0xffffu)); kv8[2 * e + 1] = bf16_to_f32((uint16_t)(kw[e] >> 16));
+                            vv8[2 * e] = bf16_to_f32((uint16_t)(vw[e] & 0xffffu)); vv8[2 * e + 1] = bf16_to_f32((uint16_t)(vw[e] >> 16));
+                        }
+                    } else {
+                        const uint8_t* ptr = (const uint8_t*)kv_cache + base;
+                        const uint32_t* kp4 = (const uint32_t*)(ptr + d0);
+                        const uint32_t* vp4 = (const uint32_t*)(ptr + HD + d0);
+                        const uint32_t kw[2] = { kp4[0], kp4[1] }, vw[2] = { vp4[0], vp4[1] };
+                        const float ks = (KV_KIND == 2) ? s_ks[t] : k_sc;
+                        const float vs = (KV_KIND == 2) ? s_vs[t] : v_sc;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const uint8_t kb = (uint8_t)(kw[e >> 2] >> (8 * (e & 3)));
+                            const uint8_t vb = (uint8_t)(vw[e >> 2] >> (8 * (e & 3)));
+                            if constexpr (KV_KIND == 1) { kv8[e] = e4m3_to_f32(kb) * ks; vv8[e] = e4m3_to_f32(vb) * vs; }
+                            else                        { kv8[e] = (float)(int8_t)kb * ks; vv8[e] = (float)(int8_t)vb * vs; }
+                        }
                     }
                 } else {
-                    const uint8_t* ptr = (const uint8_t*)kv_cache + base;
-                    const uint32_t* kp4 = (const uint32_t*)(ptr + d0);
-                    const uint32_t* vp4 = (const uint32_t*)(ptr + HD + d0);
-                    const uint32_t kw[2] = { kp4[0], kp4[1] }, vw[2] = { vp4[0], vp4[1] };
-                    const float ks = (KV_KIND == 2) ? s_ks[t] : k_sc;
-                    const float vs = (KV_KIND == 2) ? s_vs[t] : v_sc;
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const uint8_t kb = (uint8_t)(kw[e >> 2] >> (8 * (e & 3)));
-                        const uint8_t vb = (uint8_t)(vw[e >> 2] >> (8 * (e & 3)));
-                        if constexpr (KV_KIND == 1) { kv8[e] = e4m3_to_f32(kb) * ks; vv8[e] = e4m3_to_f32(vb) * vs; }
-                        else                        { kv8[e] = (float)(int8_t)kb * ks; vv8[e] = (float)(int8_t)vb * vs; }
-                    }
+                    for (int e = 0; e < 8; ++e) { kv8[e] = 0.0f; vv8[e] = 0.0f; }
                 }
-            } else {
+                v4half k0, k1;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) { kv8[e] = 0.0f; vv8[e] = 0.0f; }
+                for (int e = 0; e < 4; ++e) { k0[e] = (_Float16)kv8[e]; k1[e] = (_Float16)kv8[4 + e]; }
+                *(v4half*)(sK + t * KP + d0)     = k0;
+                *(v4half*)(sK + t * KP + d0 + 4) = k1;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sVt[(d0 + e) * VP + t] = (_Float16)vv8[e];
             }
-            v4half k0, k1;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) { k0[e] = (_Float16)kv8[e]; k1[e] = (_Float16)kv8[4 + e]; }
-            *(v4half*)(sK + t * KP + d0)     = k0;
-            *(v4half*)(sK + t * KP + d0 + 4) = k1;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) sVt[(d0 + e) * VP + t] = (_Float16)vv8[e];
         }
         __syncthreads();
 
@@ -609,10 +679,11 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
         v4float sc = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int j = 0; j < NJ; ++j) {
-            const _Float16* kp = sK + r * KP + 32 * j + 8 * g;
-            const v4half ka = *(const v4half*)kp, kb = *(const v4half*)(kp + 4);
-            sc = mfma_f16(ka, qf[j][0], sc);
-            sc = mfma_f16(kb, qf[j][1], sc);
+            const Elem* kp = sK + r * KP + 32 * j + 8 * g;
+            const Frag ka = *reinterpret_cast<const Frag*>(kp);
+            const Frag kb = *reinterpret_cast<const Frag*>(kp + 4);
+            sc = attn_mfma<Native>(ka, qf[j][0], sc);
+            sc = attn_mfma<Native>(kb, qf[j][1], sc);
         }
         /* Mask: keys past the page's end, causal, window (attn_paged_kernel's rules). */
         float tmax = -INFINITY;
@@ -625,6 +696,7 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
                 if (q_pos - k_pos >= window) ok = false;
                 if (!causal && !ahead && (k_pos - q_pos >= window)) ok = false;
             }
+            if constexpr (Native) sc[e] *= qscale;
             sc[e] = ok ? sc[e] : -INFINITY;
             tmax = fmaxf(tmax, sc[e]);
         }
@@ -632,7 +704,7 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
         tmax = fmaxf(tmax, __shfl_xor(tmax, 32, kWave));
         const float m_new = fmaxf(m_i, tmax);
         const float alpha = (m_new == -INFINITY) ? 1.0f : __builtin_amdgcn_exp2f(m_i - m_new);
-        v4half pf;
+        Frag pf;
         float psum = 0.0f;
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -640,7 +712,8 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
              * beside the row sum), see cdna_attn_cross.hip's xexp2 */
             const float p = (m_new == -INFINITY) ? 0.0f : __builtin_amdgcn_exp2f(sc[e] - m_new);
             psum += p;
-            pf[e] = (_Float16)p;
+            if constexpr (Native) pf[e] = (int16_t)f32_to_bf16(p);
+            else pf[e] = (_Float16)p;
         }
         l_part = l_part * alpha + psum;
         m_i    = m_new;
@@ -651,8 +724,8 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
         /* O^T += V^T P^T. */
 #pragma unroll
         for (int c = 0; c < NCH; ++c) {
-            const v4half va = *(const v4half*)(sVt + (16 * c + r) * VP + 4 * g);
-            o[c] = mfma_f16(va, pf, o[c]);
+            const Frag va = *reinterpret_cast<const Frag*>(sVt + (16 * c + r) * VP + 4 * g);
+            o[c] = attn_mfma<Native>(va, pf, o[c]);
         }
     }
 
