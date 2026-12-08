@@ -18,6 +18,14 @@ void cdna_collective_fini(void*);
 int cdna_rad_all_reduce(const RadArgs*, RadStream);
 int cdna_rad_all_gather(const RadArgs*, RadStream);
 int cdna_rad_moe_gemm_bf16(const RadArgs*, RadStream);
+#ifdef RAD_CDNA2
+int cdna2_hc_collective_init(const RadParam*, int, int, int, void**);
+int cdna2_rad_ar_hc_write(const RadArgs*, RadStream);
+int cdna2_rad_ar_gather_hc_write(const RadArgs*, RadStream);
+int64_t cdna2_ar_gather_hc_write_scratch(const RadArgs*);
+int cdna_shape_ar_hc_write(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_ar_gather_hc_write(const RadParam*, int, int, RadOpdDesc*);
+#endif
 
 enum {
     CDNA_PRIO_ONLY            = 10,

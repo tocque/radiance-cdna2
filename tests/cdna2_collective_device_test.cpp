@@ -144,10 +144,195 @@ void check(const KernelPlugin& plugin, const std::vector<int>& devices, bool pee
     std::printf("TP%d %s graph replay passed\n", world, peer ? "peer" : "pinned host");
 }
 
+struct HcKernels {
+    const RadKernelInfo& reduce;
+    const RadKernelInfo& write;
+    const RadKernelInfo& gather;
+    const RadKernelInfo& reduce_write;
+    const RadKernelInfo& gather_reduce_write;
+};
+
+void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>& ranks) {
+    constexpr int n = 2048, hc = 4, top_k = 8, max_rows = 33;
+    constexpr int max_slots = max_rows * top_k;
+    constexpr std::array<int, 6> rows{1, 33, 4, 33, 16, 33};
+    constexpr int xld = n + 3, hld = hc * n + 5, ild = hc + 1, eld = n + 7;
+    const auto x_pitch = [](size_t step) { return step == 1 || step == 5 ? n : xld; };
+    constexpr size_t xstep = max_rows * xld, ystep = max_rows * n;
+    constexpr size_t hstep = max_rows * hld, istep = max_rows * ild;
+    constexpr size_t estep = max_slots * eld;
+    hipcheck(hipSetDevice(device), "set HC device");
+    hipStream_t queue = nullptr;
+    hipcheck(hipStreamCreateWithFlags(&queue, hipStreamNonBlocking), "create HC stream");
+
+    const RadParam reduce_p[] = {RAD_INT("world_size", world), RAD_INT("numel", max_rows * n),
+                                 RAD_STR("dtype", "bf16"), RAD_INT("exact", 1), RAD_INT("tp_group", 2)};
+    const RadParam hc_p[] = {RAD_INT("M", max_rows), RAD_INT("n", n), RAD_INT("hc", hc),
+                             RAD_INT("world_size", world), RAD_STR("dtype", "bf16"), RAD_INT("wire", 0),
+                             RAD_INT("tp_group", 2)};
+    const RadParam gather_p[] = {RAD_INT("M", max_rows), RAD_INT("n", n), RAD_INT("hc", hc),
+                                 RAD_INT("top_k", top_k), RAD_INT("world_size", world),
+                                 RAD_STR("dtype", "bf16"), RAD_INT("wire", 0), RAD_INT("tp_group", 2),
+                                 RAD_STR("act", "sigmoid")};
+    RadArgs ar{}, a{}, ag{};
+    for (RadArgs* args : {&ar, &a, &ag}) {
+        args->rank = rank;
+        args->world_size = world;
+    }
+    ar.p = reduce_p;
+    ar.n_p = std::size(reduce_p);
+    a.p = hc_p;
+    a.n_p = std::size(hc_p);
+    ag.p = gather_p;
+    ag.n_p = std::size(gather_p);
+    CHECK(k.reduce.init(ar.p, ar.n_p, rank, world, &ar.instance) == RAD_OK);
+    CHECK(k.reduce_write.init(a.p, a.n_p, rank, world, &a.instance) == RAD_OK);
+    CHECK(k.gather_reduce_write.init(ag.p, ag.n_p, rank, world, &ag.instance) == RAD_OK);
+
+    std::vector<uint16_t> x(rows.size() * xstep), y(rows.size() * ystep), h(rows.size() * hstep);
+    std::vector<uint16_t> inj(rows.size() * istep), experts(rows.size() * estep), shared(x.size());
+    std::vector<uint16_t> bweights(rows.size() * max_slots), gates(rows.size() * max_rows);
+    std::vector<float> fweights(bweights.size());
+    std::vector<int32_t> order(bweights.size());
+    for (size_t step = 0; step < rows.size(); ++step) {
+        const int slots = rows[step] * top_k;
+        for (int i = 0; i < slots; ++i) {
+            order[step * max_slots + i] = i % 7 == 0 ? -1 : slots - 1 - i;
+            fweights[step * max_slots + i] = float(i % 29 - 14) / 29.f;
+            bweights[step * max_slots + i] = rad_f32_to_bf16(fweights[step * max_slots + i]);
+        }
+    }
+    const Device<uint16_t> dx(x), dy(y), dh(h), ref_h(h), di(inj), de(experts), ds(shared), dg(gates),
+                           dbw(bweights);
+    const Device<float> dfw(fweights);
+    const Device<int32_t> dout(order), scratch(std::vector<int32_t>(2 * max_slots));
+    ag.scratch = scratch.p;
+    ag.scratch_bytes = max_slots * sizeof(int32_t);
+    CHECK(k.gather_reduce_write.scratch(&ag) == ag.scratch_bytes);
+
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    ranks.arrive_and_wait();
+    hipcheck(hipStreamBeginCapture(queue, hipStreamCaptureModeThreadLocal), "begin HC capture");
+    for (size_t step = 0; step < rows.size(); ++step) {
+        const int M = rows[step];
+        const RadTensor xr = tens(dx.p + step * xstep, RAD_BF16, {M, n}, {x_pitch(step), 1});
+        const RadTensor yr = tens(dy.p + step * ystep, RAD_BF16, {M, n});
+        const RadTensor gain = tens(di.p + step * istep, RAD_BF16, {M, hc}, {ild, 1});
+        const RadTensor hx = tens(dh.p + step * hstep, RAD_BF16, {M, hc * n}, {hld, 1});
+        const RadTensor hy = tens(ref_h.p + step * hstep, RAD_BF16, {M, hc * n}, {hld, 1});
+        const RadTensor xh[] = {xr, gain, hx};
+        const RadTensor yh[] = {yr, gain, hy};
+        const bool use_gather = step < 4;
+        std::array<RadTensor, 8> gt{};
+        if (use_gather) {
+            gt[0] = tens(de.p + step * estep, RAD_BF16, {M * top_k, n}, {eld, 1});
+            gt[1] = step == 2 ? tens(dfw.p + step * max_slots, RAD_F32, {M, top_k})
+                              : tens(dbw.p + step * max_slots, RAD_BF16, {M, top_k});
+            gt[2] = tens(dout.p + step * max_slots, RAD_I32, {M * top_k});
+            if (step != 2) {
+                gt[3] = tens(ds.p + step * xstep, RAD_BF16, {M, n}, {xld, 1});
+                gt[4] = tens(dg.p + step * max_rows, RAD_BF16, {M, 1});
+            }
+            gt[5] = yr;
+            RadArgs base = ag;
+            base.t = gt.data();
+            base.n_t = 6;
+            base.scratch = scratch.p + max_slots;
+            CHECK(k.gather.launch(&base, queue) == RAD_OK);
+        }
+        ar.t = &yr;
+        ar.n_t = 1;
+        CHECK(k.reduce.launch(&ar, queue) == RAD_OK);
+        RadArgs w = a;
+        w.t = yh;
+        w.n_t = std::size(yh);
+        CHECK(k.write.launch(&w, queue) == RAD_OK);
+
+        if (use_gather) {
+            gt[5] = xr;
+            gt[6] = gain;
+            gt[7] = hx;
+            ag.t = gt.data();
+            ag.n_t = gt.size();
+            CHECK(k.gather_reduce_write.launch(&ag, queue) == RAD_OK);
+        } else {
+            a.t = xh;
+            a.n_t = std::size(xh);
+            CHECK(k.reduce_write.launch(&a, queue) == RAD_OK);
+        }
+    }
+    hipcheck(hipStreamEndCapture(queue, &graph), "end HC capture");
+    ranks.arrive_and_wait();
+    hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate HC graph");
+
+    for (int pass = 0; pass < 4; ++pass) {
+        for (size_t i = 0; i < h.size(); ++i) h[i] = rad_f32_to_bf16(float((i + pass) % 21) / 21.f);
+        for (size_t i = 0; i < inj.size(); ++i) inj[i] = rad_f32_to_bf16(float((i + pass) % 19) / 19.f);
+        for (size_t i = 0; i < experts.size(); ++i)
+            experts[i] = rad_f32_to_bf16(float((i + rank + pass) % 41) / 41.f - 0.5f);
+        for (size_t i = 0; i < shared.size(); ++i) shared[i] = rad_f32_to_bf16(float((i + rank) % 7) / 7.f);
+        for (size_t i = 0; i < gates.size(); ++i) gates[i] = rad_f32_to_bf16(float((i + pass) % 7) - 3.f);
+        for (size_t step = 0; step < rows.size(); ++step)
+            for (int row = 0; row < rows[step]; ++row)
+                for (int col = 0; col < n; ++col) {
+                    const auto v = bf16_input(rank, pass, step, row * n + col);
+                    x[step * xstep + row * x_pitch(step) + col] = v;
+                    y[step * ystep + row * n + col] = v;
+                }
+        const auto copy = [&](const Device<uint16_t>& dst, const std::vector<uint16_t>& src) {
+            hipcheck(hipMemcpyAsync(dst.p, src.data(), src.size() * sizeof(src[0]),
+                                   hipMemcpyHostToDevice, queue), "copy HC input");
+        };
+        copy(dx, x);
+        copy(dy, y);
+        copy(dh, h);
+        copy(ref_h, h);
+        copy(di, inj);
+        copy(de, experts);
+        copy(ds, shared);
+        copy(dg, gates);
+        hipcheck(hipGraphLaunch(exec, queue), "replay fused HC");
+        hipcheck(hipStreamSynchronize(queue), "finish fused HC replay");
+        CHECK(dh.get() == ref_h.get());  /* Includes residual padding. */
+        const auto xf = dx.get();
+        const auto yf = dy.get();
+        for (size_t step = 0; step < rows.size(); ++step)
+            for (int row = 0; row < rows[step]; ++row)
+                for (int col = 0; col < n; ++col)
+                    CHECK(xf[step * xstep + row * x_pitch(step) + col] == yf[step * ystep + row * n + col]);
+    }
+    hipcheck(hipGraphExecDestroy(exec), "destroy HC graph executable");
+    hipcheck(hipGraphDestroy(graph), "destroy HC graph");
+    hipcheck(hipStreamDestroy(queue), "destroy HC stream");
+    k.gather_reduce_write.fini(ag.instance);
+    k.reduce_write.fini(a.instance);
+    k.reduce.fini(ar.instance);
+}
+
+void check_hc(const KernelPlugin& plugin, const std::vector<int>& devices, bool required) {
+    const auto* reduce_write = plugin.row("cdna2_ar_hc_write");
+    const auto* gather_reduce_write = plugin.row("cdna2_ar_gather_hc_write");
+    if (!required && (!reduce_write || !gather_reduce_write)) return;
+    const auto* reduce = plugin.row("cdna_all_reduce_bf16");
+    const auto* write = plugin.row("hc_write_bf16");
+    const auto* gather = plugin.row("moe_gather_bf16");
+    CHECK(reduce_write && gather_reduce_write && reduce && write && gather);
+    HcKernels k{*reduce, *write, *gather, *reduce_write, *gather_reduce_write};
+    const int world = devices.size();
+    std::barrier gate(world);
+    std::vector<std::thread> threads;
+    for (int rank = 0; rank < world; ++rank)
+        threads.emplace_back(check_hc_rank, rank, devices[rank], world, k, std::ref(gate));
+    for (auto& t : threads) t.join();
+    std::printf("TP%d fused HC writes matched the unfused HIP Graph replay bit for bit\n", world);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    CHECK(argc == 2);
+    const bool require_hc = argc == 3 && std::strcmp(argv[2], "--require-hc") == 0;
+    CHECK(argc == 2 || require_hc);
     std::vector<int> devices;
     int count = 0;
     if (hipGetDeviceCount(&count) == hipSuccess) {
@@ -175,6 +360,11 @@ int main(int argc, char** argv) {
         // Exercise a rank permutation in addition to the natural device discovery order.
         if (devices.size() == 4) std::rotate(devices.begin(), devices.end() - 1, devices.end());
         check(plugin, devices, true);
+        check_hc(plugin, devices, require_hc);
     }
     check(plugin, devices, false);
+    if (require_hc && !peer) {
+        std::puts("fused HC test requires peer access");
+        return 77;
+    }
 }

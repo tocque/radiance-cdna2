@@ -44,6 +44,19 @@ models:
 
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
+`RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. With the variable unset,
+the plugin uses its measured defaults. Use `baseline` for the original CDNA2 paths, or a
+comma-separated list for an explicit selection.
+
+| Variant | Eligible paths |
+|---|---|
+| `two-shot` | Exact BF16 all-reduce on two directly connected MI250 modules at TP4 |
+| `hc-ar` | Exact P2P reduction with the gated residual write for short TP2/TP4 steps |
+| `gather-ar` | Short-step MoE gather with the reduction and residual write. Also enables `hc-ar` |
+| `gemm` | 16-lane vectorized BF16 GEMV for wide projections with up to four token rows |
+| `moe` | Vectorized small expert GEMV, combined router and shared-gate projections, and single-kernel gather for small routed batches |
+| `chain` | Native BF16 hyper-connection read and h256 paged decode dispatches on AQL |
+
 ## RDNA4 conversion and calibration
 
 From a Radiance build with libr4d and libquant, export the BF16 reference with the native MTP block:

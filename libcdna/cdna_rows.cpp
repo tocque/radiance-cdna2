@@ -205,6 +205,13 @@ static const RadConstraint cGemmQFp8a8Tiled[] = {
 
 #ifdef RAD_CDNA2
 #define CDNA_TP_WIDTHS C_GE("world_size", 2), C_LE("world_size", 4), C_DIV("world_size", 2)
+#define CDNA_HC_EXACT CDNA_TP_WIDTHS, C_IN("dtype", "bf16"), C_EQ("wire", 0), C_P2P, \
+    C_GE("M", 1), C_EQ("n", 2048), C_EQ("hc", 4)
+static const RadConstraint cArHcWrite[] = { CDNA_HC_EXACT };
+static const RadConstraint cArGatherHcWrite[] = {
+    CDNA_HC_EXACT, C_GE("top_k", 1), C_LE("top_k", 64),
+};
+#undef CDNA_HC_EXACT
 static const RadConstraint cAllReducePeer[] = {
     C_IN("dtype", "bf16"), CDNA_TP_WIDTHS, C_EQ("exact", 1), C_GE("numel", 1), C_P2P,
 };
@@ -949,6 +956,20 @@ static const RadKernelInfo kKernels[] = {
       "world_size=2 or 4", "flat or row-interleaved x -> y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cAllGatherHost), NOTUNE,
       cdna_collective_host_init, cdna_collective_fini, cdna_rad_all_gather, nullptr, nullptr, nullptr, nullptr },
+    /* Keep the optional fusions last, in dependency order, for kernel_count(). */
+    { "cdna2_ar_hc_write", "ar_hc_write", "norm",
+      "exact all-reduce in rank order followed by the gated residual write",
+      "world_size=2 or 4, n=2048, hc=4, P2P, exact wire", "bf16 y, inj and h",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cArHcWrite), NOTUNE,
+      cdna2_hc_collective_init, cdna_collective_fini, cdna2_rad_ar_hc_write,
+      nullptr, nullptr, nullptr, cdna_shape_ar_hc_write },
+    { "cdna2_ar_gather_hc_write", "ar_gather_hc_write", "norm",
+      "MoE gather followed by exact all-reduce and the gated residual write",
+      "world_size=2 or 4, n=2048, hc=4, top_k<=64, P2P, exact wire",
+      "bf16 activations, bf16 or f32 expert weights, i32 sorted slots",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cArGatherHcWrite), NOTUNE,
+      cdna2_hc_collective_init, cdna_collective_fini, cdna2_rad_ar_gather_hc_write,
+      cdna2_ar_gather_hc_write_scratch, nullptr, nullptr, cdna_shape_ar_gather_hc_write },
 #endif
 };
 
@@ -956,10 +977,20 @@ static const RadKernelInfo kKernels[] = {
 
 /* ================================================================== plugin exports */
 
+static int kernel_count()
+{
+#ifdef RAD_CDNA2
+    return NELEM(kKernels) - 2 + cdna2_variant_enabled(Cdna2Variant::HcAr)
+                              + cdna2_variant_enabled(Cdna2Variant::GatherAr);
+#else
+    return NELEM(kKernels);
+#endif
+}
+
 static const RadKernelSchemaSubset& plugin_schemas(void)
 {
     static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, NELEM(kKernels));
+        rad_build_kernel_schema_subset(kKernels, kernel_count());
     return sub;
 }
 
@@ -977,7 +1008,7 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i)
 
 extern "C" int rad_kernel_count(void)
 {
-    return NELEM(kKernels);
+    return kernel_count();
 }
 
 extern "C" const RadKernelInfo* rad_kernel_at(int i)
@@ -991,7 +1022,8 @@ extern "C" int rad_kernel_concurrent(int i)
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
 #ifdef RAD_CDNA2
-    if (k->init == cdna_collective_init || k->init == cdna_collective_host_init) return 0;
+    if (k->init == cdna_collective_init || k->init == cdna_collective_host_init ||
+        k->init == cdna2_hc_collective_init) return 0;
 #endif
     /* lora_*: ordered behind the GEMM whose y they update, out of the overlap analysis. */
     if (std::strncmp(k->name, "lora_", 5) == 0) return 0;
@@ -1002,7 +1034,8 @@ extern "C" int rad_kernel_concurrent(int i)
 extern "C" int rad_kernel_collective(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
-    return k && (k->init == cdna_collective_init || k->init == cdna_collective_host_init);
+    return k && (k->init == cdna_collective_init || k->init == cdna_collective_host_init ||
+                 k->init == cdna2_hc_collective_init);
 }
 
 extern "C" int rad_kernel_chain(int i)

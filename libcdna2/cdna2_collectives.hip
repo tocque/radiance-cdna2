@@ -6,6 +6,9 @@
 #include "cdna_args.h"
 #include "cdna_common.h"
 #include "cdna_launch.h"
+#include "cdna_plugin.h"
+#include "cdna2_moe_gather.h"
+#include "cdna2_variants.h"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +31,12 @@ namespace {
 constexpr int kMaxRanks = 4;
 constexpr int kBlocks = 64;
 constexpr int kThreads = 256;
+constexpr int kLocalGatherSlots = 256;
+constexpr int kDecodeWriteRows = 16;
+constexpr int kDecodeGatherSlots = 32;
+constexpr int kDecodeGatherTopK = 8;
+constexpr size_t kMinTwoShotBytes = 4 * 1024;
+constexpr size_t kMaxTwoShotBytes = 512 * 1024;
 constexpr size_t kMaxDoubleBufferedBytes = 2 * 1024 * 1024;
 constexpr char kKfdNodes[] = "/sys/class/kfd/kfd/topology/nodes";
 
@@ -160,18 +169,53 @@ __device__ void exchange(const Peers& peers, int rank, int world, bool done)
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
 }
 
+__device__ unsigned next_ticket(const Peers& peers, int rank, unsigned& shared)
+{
+    if (threadIdx.x == 0)
+        shared = __hip_atomic_load(peers.rank[rank].mailbox->ready + blockIdx.x, __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_SYSTEM) + 1;
+    __syncthreads();
+    return shared;
+}
+
+template <int World>
+__device__ void exchange_ticket(const Peers& peers, int rank, unsigned ticket, bool second = false)
+{
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        Mailbox* local = peers.rank[rank].mailbox;
+        unsigned* flag = (second ? local->done : local->ready) + blockIdx.x;
+        __hip_atomic_store(flag, ticket, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        for (int r = 0; r < World; ++r) {
+            if (r == rank) continue;
+            Mailbox* remote = peers.rank[r].mailbox;
+            await((second ? remote->done : remote->ready) + blockIdx.x, ticket);
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+}
+
+template <int BufferedRanks>
+__device__ uint16_t reduce_element(const Peers& peers, int world, size_t at)
+{
+    float sum = 0.0f;
+    for (int r = 0; r < (BufferedRanks ? BufferedRanks : world); ++r)
+        sum += bf16_to_f32(static_cast<const uint16_t*>(peers.rank[r].staging)[at]);
+    return f32_to_bf16(sum);
+}
+
 template <typename T, bool Reduce, int BufferedRanks = 0>
 __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
                            int64_t n, int64_t row, int64_t x_pitch, int64_t y_pitch,
                            size_t slot_stride)
 {
-    __shared__ unsigned ticket;
+    __shared__ unsigned shared_ticket;
+    unsigned ticket = 0;
     size_t stage_off = 0;
     if constexpr (BufferedRanks) {
-        if (threadIdx.x == 0)
-            ticket = __hip_atomic_load(peers.rank[rank].mailbox->ready + blockIdx.x, __ATOMIC_RELAXED,
-                                       __HIP_MEMORY_SCOPE_SYSTEM) + 1;
-        __syncthreads();
+        ticket = next_ticket(peers, rank, shared_ticket);
         stage_off = (ticket & 1u) * slot_stride;
     }
     T* stage = static_cast<T*>(peers.rank[rank].staging) + stage_off;
@@ -182,30 +226,155 @@ __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
     if constexpr (BufferedRanks) {
         // Before overwriting a slot, this rank has observed the previous ticket from all peers.
         // A peer must finish reading that slot before posting its next ticket on the same stream.
-        __threadfence_system();
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __hip_atomic_store(peers.rank[rank].mailbox->ready + blockIdx.x, ticket,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-            for (int r = 0; r < BufferedRanks; ++r)
-                if (r != rank) await(peers.rank[r].mailbox->ready + blockIdx.x, ticket);
-        }
-        __syncthreads();
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+        exchange_ticket<BufferedRanks>(peers, rank, ticket);
     } else {
         exchange(peers, rank, world, false);
     }
 
     for (int64_t i = first; i < n; i += stride) {
         if constexpr (Reduce) {
-            float sum = 0.0f;
-            for (int r = 0; r < (BufferedRanks ? BufferedRanks : world); ++r)
-                sum += bf16_to_f32(static_cast<const T*>(peers.rank[r].staging)[stage_off + i]);
-            y[i] = f32_to_bf16(sum);
+            y[i] = reduce_element<BufferedRanks>(peers, world, stage_off + i);
         } else {
             const int64_t dst = (i / row) * y_pitch + i % row;
             for (int r = 0; r < (BufferedRanks ? BufferedRanks : world); ++r)
                 y[dst + r * row] = static_cast<const T*>(peers.rank[r].staging)[stage_off + i];
+        }
+    }
+    if constexpr (!BufferedRanks) exchange(peers, rank, world, true);
+}
+
+/* The four waves of a block each own a contiguous 64-element stripe. Their owners
+ * reduce those stripes in rank order, and all ranks copy the once-rounded results.
+ * All waits concern the same CTA on the peers. Posting the next raw tile proves
+ * that the posting rank has finished reading the previous result tiles. */
+__global__ void two_shot(Peers peers, int rank, const uint16_t* x, uint16_t* y,
+                         int64_t n, size_t raw_stride, size_t shard_stride)
+{
+    constexpr int kStripe = kThreads / kMaxRanks;
+    constexpr int stride = kBlocks * kThreads;
+    constexpr int shard_step = kBlocks * kStripe;
+    __shared__ unsigned shared_ticket;
+    const unsigned ticket = next_ticket(peers, rank, shared_ticket);
+    const size_t parity = ticket & 1u;
+    const size_t raw_off = parity * raw_stride;
+    const size_t shard_off = 2 * raw_stride + parity * shard_stride;
+    const int64_t first = blockIdx.x * kThreads + threadIdx.x;
+    const int64_t shard_first = blockIdx.x * kStripe + threadIdx.x % kStripe;
+    const int owner = threadIdx.x / kStripe;
+    auto* local = static_cast<uint16_t*>(peers.rank[rank].staging);
+    for (int64_t i = first; i < n; i += stride)
+        local[raw_off + i] = x[i];
+    exchange_ticket<kMaxRanks>(peers, rank, ticket);
+    if (rank == owner) {
+        int64_t shard = shard_first;
+        for (int64_t i = first; i < n; i += stride, shard += shard_step)
+            local[shard_off + shard] = reduce_element<kMaxRanks>(peers, kMaxRanks, raw_off + i);
+    }
+    exchange_ticket<kMaxRanks>(peers, rank, ticket, true);
+    const auto* reduced = static_cast<const uint16_t*>(peers.rank[owner].staging) + shard_off;
+    int64_t shard = shard_first;
+    for (int64_t i = first; i < n; i += stride, shard += shard_step)
+        y[i] = reduced[shard];
+}
+
+struct HcTile {
+    uint16_t* y;
+    const uint16_t* inj;
+    uint16_t* h;
+    int64_t y_ld;
+    int64_t inj_ld;
+    int64_t h_ld;
+    int rows;
+    int cols;
+    int hc;
+};
+
+struct GatherInputs {
+    const uint16_t* experts;
+    const void* weights;
+    const int32_t* sorted;
+    const int32_t* inverse;
+    const uint16_t* shared;
+    const uint16_t* gates;
+    int64_t experts_ld;
+    int64_t shared_ld;
+    int64_t gates_ld;
+    int top_k;
+    bool sigmoid;
+};
+
+__global__ void build_inverse(const int32_t* sorted, int32_t* inverse, int slots)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= slots) return;
+    const int id = sorted[i];
+    if (id >= 0 && id < slots) inverse[id] = i;
+}
+
+template <int BufferedRanks, bool Gather, bool FloatWeights = false>
+__global__ void hc_collective(Peers peers, int rank, int world, HcTile h, GatherInputs g,
+                              size_t slot_stride)
+{
+    __shared__ unsigned shared_ticket;
+    unsigned ticket = 0;
+    size_t stage_off = 0;
+    if constexpr (BufferedRanks) {
+        ticket = next_ticket(peers, rank, shared_ticket);
+        stage_off = (ticket & 1u) * slot_stride;
+    }
+
+    const int32_t* inverse = g.inverse;
+    if constexpr (Gather) {
+        __shared__ int32_t local_inverse[kLocalGatherSlots];
+        if (!inverse) {
+            const int slots = h.rows * g.top_k;
+            const int i = threadIdx.x;
+            if (i < slots) local_inverse[i] = -1;
+            __syncthreads();
+            if (i < slots) {
+                const int id = g.sorted[i];
+                if (id >= 0 && id < slots) local_inverse[id] = i;
+            }
+            __syncthreads();
+            inverse = local_inverse;
+        }
+    }
+
+    auto* stage = static_cast<uint16_t*>(peers.rank[rank].staging) + stage_off;
+    const int64_t count = (int64_t)h.rows * h.cols;
+    const int64_t first = blockIdx.x * kThreads + threadIdx.x;
+    constexpr int stride = kBlocks * kThreads;
+    for (int64_t i = first; i < count; i += stride) {
+        const int row = i / h.cols;
+        const int col = i % h.cols;
+        if constexpr (Gather) {
+            const int64_t at = (int64_t)row * g.top_k;
+            const void* weights;
+            if constexpr (FloatWeights)
+                weights = static_cast<const float*>(g.weights) + at;
+            else
+                weights = static_cast<const uint16_t*>(g.weights) + at;
+            const auto* shared = g.shared ? g.shared + row * g.shared_ld : nullptr;
+            const float gate = shared ? cdna2_moe_shared_gate(g.gates[row * g.gates_ld], g.sigmoid) : 0.0f;
+            stage[i] = cdna2_moe_gather_column<FloatWeights>(g.experts, g.experts_ld, weights,
+                                                            inverse + at, g.top_k, shared, gate, col);
+        } else {
+            stage[i] = h.y[row * h.y_ld + col];
+        }
+    }
+    if constexpr (BufferedRanks) exchange_ticket<BufferedRanks>(peers, rank, ticket);
+    else exchange(peers, rank, world, false);
+
+    for (int64_t i = first; i < count; i += stride) {
+        const int row = i / h.cols;
+        const int col = i % h.cols;
+        const uint16_t reduced = reduce_element<BufferedRanks>(peers, world, stage_off + i);
+        h.y[row * h.y_ld + col] = reduced;
+        const float y = bf16_to_f32(reduced);
+        for (int c = 0; c < h.hc; ++c) {
+            uint16_t* dst = h.h + row * h.h_ld + (int64_t)c * h.cols + col;
+            const float gain = bf16_to_f32(h.inj[row * h.inj_ld + c]);
+            *dst = cdna2_moe_f32_to_bf16_rne(bf16_to_f32(*dst) + gain * y);
         }
     }
     if constexpr (!BufferedRanks) exchange(peers, rank, world, true);
@@ -225,6 +394,8 @@ struct Group {
                 (void)hipHostFree(p);
             } else if (hipSetDevice(devices[r]) == hipSuccess) {
                 (void)hipFree(p);
+                if (two_shot_peers.rank[r].mailbox)
+                    (void)hipFree(two_shot_peers.rank[r].mailbox);
             }
         }
         if (current >= 0) (void)hipSetDevice(current);
@@ -237,8 +408,11 @@ struct Group {
         if (devices[rank] == device) return wait_for(lock, ready);
         if (devices[rank] != -1) return RAD_E_INVAL;
         devices[rank] = device;
-        if (++joined == world && !host && bytes <= kMaxDoubleBufferedBytes)
+        if (++joined == world && !host && bytes <= kMaxDoubleBufferedBytes) {
             double_buffered = mi250_double_buffered(devices, world);
+            two_shot_available = double_buffered && world == kMaxRanks && element_bytes == 2 &&
+                                 bytes >= kMinTwoShotBytes && cdna2_variant_enabled(Cdna2Variant::TwoShot);
+        }
         cv.notify_all();
         if (wait_for(lock, joined) != RAD_OK) return status;
 
@@ -269,6 +443,27 @@ struct Group {
         }
         peers.rank[rank] = { static_cast<Mailbox*>(base), static_cast<Mailbox*>(base) + 1 };
 
+        if (two_shot_available) {
+            const size_t total_two_shot = sizeof(Mailbox) +
+                                          2 * (two_shot_raw_stride() + two_shot_shard_stride()) * element_bytes;
+            void* extra = nullptr;
+            if (hipExtMallocWithFlags(&extra, total_two_shot, hipDeviceMallocUncached) == hipSuccess) {
+                if (hipMemset(extra, 0, sizeof(Mailbox)) != hipSuccess ||
+                    hipStreamSynchronize(nullptr) != hipSuccess) {
+                    (void)hipFree(extra);
+                    extra = nullptr;
+                }
+            }
+            if (extra) {
+                auto* mb = static_cast<Mailbox*>(extra);
+                two_shot_peers.rank[rank] = {mb, mb + 1};
+            } else {
+                // This allocation is optional. All ranks finish join before any launch.
+                two_shot_available = false;
+                (void)hipGetLastError();
+            }
+        }
+
         for (int r = 0; !host && r < world; ++r) {
             if (devices[r] == device) continue;
             const hipError_t rc = hipDeviceEnablePeerAccess(devices[r], 0);
@@ -284,12 +479,24 @@ struct Group {
         return wait_for(lock, ready);
     }
 
+    size_t two_shot_raw_stride() const
+    {
+        return std::min(bytes, kMaxTwoShotBytes) / element_bytes;
+    }
+
+    size_t two_shot_shard_stride() const
+    {
+        return ((two_shot_raw_stride() + kThreads - 1) / kThreads) * (kThreads / kMaxRanks);
+    }
+
     const int world;
     const bool host;
     const size_t bytes;
     Peers peers{};
+    Peers two_shot_peers{};
     const size_t element_bytes;
     bool double_buffered = false;
+    bool two_shot_available = false;
 
 private:
     int wait_for(std::unique_lock<std::mutex>& lock, const int& count)
@@ -314,13 +521,20 @@ using GroupKey = std::tuple<long long, int, bool, size_t, size_t>;
 std::mutex groups_mu;
 std::map<GroupKey, std::weak_ptr<Group>> groups;
 
-int init(const RadParam* p, int n_p, int rank, int world, void** out, bool host)
+int init(const RadParam* p, int n_p, int rank, int world, void** out, bool host, bool hc = false)
 {
     if (!out) return RAD_E_INVAL;
     *out = nullptr;
     if ((world != 2 && world != 4) || rank < 0 || rank >= world) return RAD_E_INVAL;
     if (rad_param_geti(p, n_p, "world_size", world) != world) return RAD_E_SHAPE;
-    const auto n = rad_param_getdim(p, n_p, "numel", 0);
+    auto n = rad_param_getdim(p, n_p, "numel", 0);
+    if (hc) {
+        const auto rows = rad_param_getdim(p, n_p, "M", 0);
+        const auto cols = rad_param_getdim(p, n_p, "n", 0);
+        if (rows <= 0 || cols <= 0 || rows > INT_MAX / cols) return RAD_E_SHAPE;
+        if (rad_param_geti(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
+        n = rows * cols;
+    }
     const auto size = rad_dtype_bytes(rad_param_getdt(p, n_p, "dtype"), 1);
     if (n <= 0 || n > INT_MAX || (size != 2 && size != 4)) return RAD_E_SHAPE;
 
@@ -367,6 +581,15 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor& x, const RadTens
     if (!cdna_aligned(x.data, sizeof(T)) || !cdna_aligned(y.data, sizeof(T)))
         return CDNA_NO(RAD_E_ALIGN);
     const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
+    if constexpr (Reduce) {
+        if (group.two_shot_available && n >= (int64_t)(kMinTwoShotBytes / sizeof(T)) &&
+            (uint64_t)n <= group.two_shot_raw_stride()) {
+            CDNA_KLAUNCH(two_shot, grid, dim3(kThreads), (hipStream_t)stream, group.two_shot_peers,
+                         a->rank, static_cast<const uint16_t*>(x.data), static_cast<uint16_t*>(y.data),
+                         n, group.two_shot_raw_stride(), group.two_shot_shard_stride());
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+    }
     if (group.double_buffered && group.world == 4)
         CDNA_KLAUNCH(CDNA_KNAME(collective<T, Reduce, 4>), grid, dim3(kThreads), (hipStream_t)stream,
                      group.peers, a->rank, group.world, static_cast<const T*>(x.data),
@@ -382,11 +605,66 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor& x, const RadTens
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
+int hc_tile(const RadArgs* a, int operand, HcTile& h)
+{
+    const RadTensor* y = cdna_opt(a, operand);
+    const RadTensor* inj = cdna_opt(a, operand + 1);
+    const RadTensor* stream = cdna_opt(a, operand + 2);
+    if (!y || !inj || !stream || !y->data || !inj->data || !stream->data)
+        return CDNA_NO(RAD_E_INVAL);
+    if (y->dtype != RAD_BF16 || inj->dtype != RAD_BF16 || stream->dtype != RAD_BF16)
+        return CDNA_NO(RAD_E_DTYPE);
+    if (!cdna_aligned(y->data, 2) || !cdna_aligned(inj->data, 2) || !cdna_aligned(stream->data, 2))
+        return CDNA_NO(RAD_E_ALIGN);
+    if (cdna_geti_or(a, "wire", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
+    const int64_t cols = cdna_geti_or(a, "n", 0);
+    const int64_t hc = cdna_geti_or(a, "hc", 0);
+    if (cols <= 0 || cols > INT_MAX || hc < 2 || hc > 8) return CDNA_NO(RAD_E_SHAPE);
+    long long rows = 0, i_rows = 0, h_rows = 0;
+    const int64_t y_ld = cdna_rows_pitch(y, cols, &rows);
+    const int64_t inj_ld = cdna_rows_pitch(inj, hc, &i_rows);
+    const int64_t h_ld = cdna_rows_pitch(stream, hc * cols, &h_rows);
+    if (y_ld < cols || inj_ld < hc || h_ld < hc * cols || i_rows < rows || h_rows < rows)
+        return CDNA_NO(RAD_E_STRIDE);
+    if (rows <= 0 || rows > INT_MAX / cols) return CDNA_NO(RAD_E_SHAPE);
+    h = {static_cast<uint16_t*>(y->data), static_cast<const uint16_t*>(inj->data),
+         static_cast<uint16_t*>(stream->data), y_ld, inj_ld, h_ld, (int)rows, (int)cols, (int)hc};
+    return RAD_OK;
+}
+
+template <bool Gather, bool FloatWeights = false>
+int launch_hc(const RadArgs* a, RadStream stream, const HcTile& h, const GatherInputs& g)
+{
+    if (!a->instance) return CDNA_NO(RAD_E_STATE);
+    const Group& group = **static_cast<const std::shared_ptr<Group>*>(a->instance);
+    const int64_t n = (int64_t)h.rows * h.cols;
+    if (group.element_bytes != 2 || (uint64_t)n > group.bytes / 2)
+        return CDNA_NO(RAD_E_SHAPE);
+    if (a->rank < 0 || a->rank >= group.world || a->world_size != group.world)
+        return CDNA_NO(RAD_E_INVAL);
+    const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
+    if (group.double_buffered && group.world == 4)
+        CDNA_KLAUNCH(CDNA_KNAME(hc_collective<4, Gather, FloatWeights>), grid, dim3(kThreads),
+                     (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
+    else if (group.double_buffered)
+        CDNA_KLAUNCH(CDNA_KNAME(hc_collective<2, Gather, FloatWeights>), grid, dim3(kThreads),
+                     (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
+    else
+        CDNA_KLAUNCH(CDNA_KNAME(hc_collective<0, Gather, FloatWeights>), grid, dim3(kThreads),
+                     (hipStream_t)stream, group.peers, a->rank, group.world, h, g, 0);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
 } // namespace
 
 extern "C" int cdna_collective_init(const RadParam* p, int n_p, int rank, int world, void** out)
 {
     return init(p, n_p, rank, world, out, false);
+}
+
+extern "C" int cdna2_hc_collective_init(const RadParam* p, int n_p, int rank, int world, void** out)
+{
+    return init(p, n_p, rank, world, out, false, true);
 }
 
 extern "C" int cdna_collective_host_init(const RadParam* p, int n_p, int rank, int world, void** out)
@@ -409,6 +687,116 @@ extern "C" int cdna_rad_all_reduce(const RadArgs* a, RadStream stream)
     if (!cdna_contig(x) || !cdna_contig(y)) return CDNA_NO(RAD_E_STRIDE);
     if (cdna_numel(y) < cdna_numel(x)) return CDNA_NO(RAD_E_SHAPE);
     return launch<uint16_t, true>(a, stream, *x, *y, 1, 1, 1);
+}
+
+static int reduce_then_write(const RadArgs* a, RadStream stream, int operand)
+{
+    RadArgs part = *a;
+    part.t = a->t + operand;
+    part.n_t = 1;
+    const int rc = cdna_rad_all_reduce(&part, stream);
+    if (rc != RAD_OK) return rc;
+    part.n_t = 3;
+    return cdna_rad_hc_write(&part, stream);
+}
+
+extern "C" int cdna2_rad_ar_hc_write(const RadArgs* a, RadStream stream)
+{
+    HcTile h{};
+    const int rc = hc_tile(a, 0, h);
+    if (rc != RAD_OK) return rc;
+    // The full TP2 declaration covers prefill. Use its ordinary kernels at tall heights.
+    if (h.rows > kDecodeWriteRows && cdna_contig(cdna_opt(a, 0)))
+        return reduce_then_write(a, stream, 0);
+    return launch_hc<false>(a, stream, h, {});
+}
+
+extern "C" int64_t cdna2_ar_gather_hc_write_scratch(const RadArgs* a)
+{
+    const int64_t rows = rad_param_getdim(a->p, a->n_p, "M", 0);
+    const int64_t top_k = cdna_geti_or(a, "top_k", 0);
+    if (rows <= 0 || top_k <= 0 || rows > INT_MAX / top_k) return 0;
+    const int64_t slots = rows * top_k;
+    return slots > kDecodeGatherSlots || top_k > kDecodeGatherTopK ? slots * sizeof(int32_t) : 0;
+}
+
+extern "C" int cdna2_rad_ar_gather_hc_write(const RadArgs* a, RadStream stream)
+{
+    HcTile h{};
+    const int rc = hc_tile(a, 5, h);
+    if (rc != RAD_OK) return rc;
+
+    const RadTensor* experts = cdna_opt(a, 0);
+    const RadTensor* weights = cdna_opt(a, 1);
+    const RadTensor* sorted = cdna_opt(a, 2);
+    const RadTensor* shared = cdna_opt(a, 3);
+    const RadTensor* gates = cdna_opt(a, 4);
+    if (shared && !shared->data) shared = nullptr;
+    if (gates && !gates->data) gates = nullptr;
+    if (!experts || !weights || !sorted || !experts->data || !weights->data || !sorted->data ||
+        ((shared != nullptr) != (gates != nullptr)))
+        return CDNA_NO(RAD_E_INVAL);
+    if (experts->dtype != RAD_BF16 || sorted->dtype != RAD_I32 ||
+        (weights->dtype != RAD_BF16 && weights->dtype != RAD_F32) ||
+        (shared && (shared->dtype != RAD_BF16 || gates->dtype != RAD_BF16)))
+        return CDNA_NO(RAD_E_DTYPE);
+    if (!cdna_aligned(experts->data, 2) || !cdna_aligned(sorted->data, 4) ||
+        !cdna_aligned(weights->data, weights->dtype == RAD_F32 ? 4 : 2) ||
+        (shared && (!cdna_aligned(shared->data, 2) || !cdna_aligned(gates->data, 2))))
+        return CDNA_NO(RAD_E_ALIGN);
+
+    const int64_t top_k = cdna_geti_or(a, "top_k", 0);
+    if (top_k <= 0 || top_k > 64 || h.rows > INT_MAX / top_k)
+        return CDNA_NO(RAD_E_SHAPE);
+    const int slots = h.rows * (int)top_k;
+    if ((slots > kDecodeGatherSlots || top_k > kDecodeGatherTopK) && cdna_contig(cdna_opt(a, 5))) {
+        RadArgs gather = *a;
+        gather.n_t = 6;
+        const int gather_rc = cdna_rad_moe_gather(&gather, stream);
+        if (gather_rc != RAD_OK) return gather_rc;
+        return reduce_then_write(a, stream, 5);
+    }
+    long long expert_rows = 0;
+    const int64_t expert_ld = cdna_rows_pitch(experts, h.cols, &expert_rows);
+    if (expert_ld < h.cols || expert_rows < slots ||
+        !cdna_contig(weights) || !cdna_contig(sorted) ||
+        cdna_numel(weights) < slots || cdna_numel(sorted) < slots)
+        return CDNA_NO(RAD_E_SHAPE);
+
+    const char* act = cdna_gets(a, "act");
+    const bool sigmoid = act && std::strcmp(act, "sigmoid") == 0;
+    int64_t shared_ld = 0, gates_ld = 0;
+    if (shared) {
+        if (act && !sigmoid && std::strcmp(act, "none") != 0) return CDNA_NO(RAD_E_INVAL);
+        long long shared_rows = 0, gates_rows = 0;
+        shared_ld = cdna_rows_pitch(shared, h.cols, &shared_rows);
+        gates_ld = cdna_rows_pitch(gates, 1, &gates_rows);
+        if (shared_ld < h.cols || gates_ld < 1 || shared_rows < h.rows || gates_rows < h.rows)
+            return CDNA_NO(RAD_E_STRIDE);
+    }
+
+    // Pitched residuals cannot use the flat all_reduce entry. Their collective stages
+    // by logical element and reads/writes using the caller's pitches.
+    int32_t* inverse = nullptr;
+    if (slots > kLocalGatherSlots) {
+        const int64_t bytes = (int64_t)slots * sizeof(int32_t);
+        if (!a->scratch || a->scratch_bytes < bytes) return CDNA_NO(RAD_E_SCRATCH);
+        inverse = static_cast<int32_t*>(a->scratch);
+        hipStream_t st = (hipStream_t)stream;
+        if (hipMemsetAsync(inverse, 0xff, bytes, st) != hipSuccess)
+            return CDNA_NO(RAD_E_DEVICE);
+        CDNA_KLAUNCH(build_inverse, dim3((unsigned)(((int64_t)slots + kThreads - 1) / kThreads)),
+                     dim3(kThreads), st, static_cast<const int32_t*>(sorted->data), inverse, slots);
+        if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
+    }
+
+    const GatherInputs g{static_cast<const uint16_t*>(experts->data), weights->data,
+                         static_cast<const int32_t*>(sorted->data), inverse,
+                         shared ? static_cast<const uint16_t*>(shared->data) : nullptr,
+                         gates ? static_cast<const uint16_t*>(gates->data) : nullptr,
+                         expert_ld, shared_ld, gates_ld, (int)top_k, sigmoid};
+    return weights->dtype == RAD_F32 ? launch_hc<true, true>(a, stream, h, g)
+                                     : launch_hc<true>(a, stream, h, g);
 }
 
 extern "C" int cdna_rad_all_gather(const RadArgs* a, RadStream stream)

@@ -745,6 +745,15 @@ foreach(cdna IN ITEMS cdna cdna2)
   endif()
 endforeach()
 
+if(RAD_HIP_FOUND AND TARGET libcdna2)
+  add_test(NAME cdna2_variants_selftest
+           COMMAND cdna_selftest $<TARGET_FILE:libcdna2>)
+  set_tests_properties(cdna2_variants_selftest PROPERTIES
+    LABELS "fast;unit"
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home;RADIANCE_CDNA2_VARIANTS=gather-ar,chain")
+endif()
+
 # libcdna's runtime-LoRA rows on a gfx908 card (tests/cdna_lora_device_test.cpp): lora_cases.h's
 # matrix against double sums and libref's bytes, and lora_expand_mm against double sums. rad-kbench
 # never reaches these ops (no fixture records them). Skipped (77) without a gfx908 card.
@@ -779,10 +788,17 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     RUN_SERIAL TRUE
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
-    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
-endif()
+    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=baseline")
 
-if(RAD_HIP_FOUND AND TARGET libcdna2)
+  add_test(NAME cdna2_collective_variants_card
+           COMMAND cdna2_collective_device_test $<TARGET_FILE:libcdna2> --require-hc)
+  set_tests_properties(cdna2_collective_variants_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=two-shot,gather-ar")
+
   add_executable(cdna2_chain_device_test cdna2_chain_device_test.cpp)
   set_target_properties(cdna2_chain_device_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
@@ -796,9 +812,7 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=chain")
-endif()
 
-if(RAD_HIP_FOUND AND TARGET libcdna2)
   add_executable(cdna2_bf16_device_test cdna2_bf16_device_test.cpp)
   set_target_properties(cdna2_bf16_device_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
