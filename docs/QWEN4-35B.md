@@ -10,20 +10,22 @@ Build `libcdna2` for `gfx90a` and export the BF16 checkpoint to a `.rad` contain
 the checkpoint's n-gram shards into the contiguous table Radiance can keep in host memory.
 
 ```sh
-cmake -S . -B build-cdna -G Ninja -DRAD_GPU_TARGETS=gfx90a -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cdna --target radiance rad-convert libcdna2 libgeneric libavx libref libquant qwen4exp_fp8
-export RADIANCE_HOME="$PWD/build-cdna/radiance_home"
-build-cdna/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 0 \
+cmake -S . -B build-cdna2 -G Ninja -DRAD_GPU_TARGETS=gfx90a -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cdna2 --target radiance rad-convert libcdna2 libgeneric libavx libref libquant qwen4exp_fp8
+export RADIANCE_HOME="$PWD/build-cdna2/radiance_home"
+build-cdna2/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 0 \
     --max-ctx 2048 --max-tok 128 --kernels libcdna2:libavx:libref \
     -o "$PWD/qwen4-35b-a3b-bf16.rad"
 ```
 
 Use this configuration for a text smoke test with two visible `gfx90a` devices. For TP4, expose
-four and change `tp` to `4`. On MI250, select both GCDs on the same module for TP2.
-`libcdna2` uses the local xGMI link for its TP2 BF16 all-reduce when both GCDs are visible and peer
-access is available. TP4 uses rank-ordered exact reduction over peer links when available.
+four and change `tp` to `4`. On MI250, select both GCDs from one module for TP2, or both GCDs
+from each of two directly connected modules for TP4. `libcdna2` uses a double-buffered collective
+when KFD reports those xGMI links, HIP peer access is available, and each rank reserves at most
+2 MiB of staging per slot. Both the double-buffered and fallback reductions sum in rank order.
 With `ngram-placement: auto`, Radiance tries VRAM, pinned host RAM, and a host gather from the
-file in that order.
+file in that order. Set `server.kernels` to `libcdna2:libavx:libref` when migrating a config from the
+combined CDNA backend.
 
 ```yaml
 server:
@@ -40,7 +42,7 @@ models:
     num-speculative-tokens: 0
 ```
 
-Start the server with `build-cdna/bin/radiance --config radiance.yaml`.
+Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
 ## RDNA4 conversion and calibration
 
