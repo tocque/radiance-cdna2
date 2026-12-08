@@ -208,7 +208,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna2_collective|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna2_(chain|collective)|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_TESTS_NO_CORE)
@@ -780,6 +780,22 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
+if(RAD_HIP_FOUND AND TARGET libcdna2)
+  add_executable(cdna2_chain_device_test cdna2_chain_device_test.cpp)
+  set_target_properties(cdna2_chain_device_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(cdna2_chain_device_test PRIVATE ${RAD_TEST_CORE} ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(cdna2_chain_device_test libcdna2)
+  add_test(NAME cdna2_chain_device_test_card
+           COMMAND cdna2_chain_device_test $<TARGET_FILE:libcdna2>)
+  set_tests_properties(cdna2_chain_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=chain")
 endif()
 
 # ================================================================== the chained waits' scalar-cache flush

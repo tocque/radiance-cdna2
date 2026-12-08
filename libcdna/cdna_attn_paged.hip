@@ -22,6 +22,7 @@
 #include "cdna_args.h"
 #include "cdna_launch.h"
 #ifdef RAD_CDNA2
+#include "cdna2_chain.h"
 #include "cdna2_mfma.h"
 #endif
 
@@ -122,9 +123,9 @@ __device__ __forceinline__ long long key_off(const int32_t* bt_row, int bi, int 
  * KV head share one read; at GQA 16 two blocks share it 8-way; at GQA 2 (the sliding layers) up to
  * four tokens of two heads; and at prefill eight rows of the same sequence.
  */
-template <int HD, int GQA, int KV_KIND, int PB = kBlockSize> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
-__global__ void __launch_bounds__(kNThreads)
-attn_paged_kernel(const uint16_t* __restrict__ q,
+template <int HD, int GQA, int KV_KIND, int PB> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
+__device__ __forceinline__ void
+attn_paged_body(const uint16_t* __restrict__ q,
                   const void* __restrict__ kv_cache,
                   const int32_t* __restrict__ block_table,
                   const int32_t* __restrict__ seqused,
@@ -464,6 +465,38 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
     }
 }
 
+/* The body can return for an empty sequence, split or subwave. Every launched block still
+ * reaches the chained completion, even when the body has nothing to write. */
+template <int HD, int GQA, int KV_KIND, int PB = kBlockSize, typename Chain = void>
+__global__ void __launch_bounds__(kNThreads)
+attn_paged_kernel(const uint16_t* __restrict__ q,
+                  const void* __restrict__ kv_cache,
+                  const int32_t* __restrict__ block_table,
+                  const int32_t* __restrict__ seqused,
+                  const float* __restrict__ k_descale,
+                  const float* __restrict__ v_descale,
+                  const int32_t* __restrict__ cu_seqlens,
+                  uint16_t* __restrict__ out,
+                  float* __restrict__ partial_o,
+                  float* __restrict__ partial_lse,
+                  int num_seqs, int q_len_param, int n_head_kv, int max_blocks_per_seq,
+                  long long q_row_stride, long long o_row_stride,
+                  long long kv_nb0, long long kv_nb1, long long kv_nb2,
+                  float sm_scale, int causal, int window, int ahead, int num_splits, int des_per)
+{
+#ifdef RAD_CDNA2
+    if constexpr (std::is_same_v<Chain, r4dchain>) gen_chain_wait();
+#endif
+    attn_paged_body<HD, GQA, KV_KIND, PB>(q, kv_cache, block_table, seqused, k_descale, v_descale,
+                                        cu_seqlens, out, partial_o, partial_lse, num_seqs,
+                                        q_len_param, n_head_kv, max_blocks_per_seq, q_row_stride,
+                                        o_row_stride, kv_nb0, kv_nb1, kv_nb2, sm_scale, causal,
+                                        window, ahead, num_splits, des_per);
+#ifdef RAD_CDNA2
+    if constexpr (std::is_same_v<Chain, r4dchain>) gen_chain_done();
+#endif
+}
+
 /* ---- prefill: MFMA flash attention -----------------------------------------------------------
  *
  * One block a (sequence, kv head, 64 query rows); a row is (query token, head of the kv head's GQA
@@ -751,8 +784,8 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
  * 60 splits, more than the attention.) The weights and the order of the sum per dimension are the
  * old kernel's. */
 template <int HD>
-__global__ void __launch_bounds__(HD)
-attn_merge_kernel(const float* __restrict__ partial_o,
+__device__ __forceinline__ void
+attn_merge_body(const float* __restrict__ partial_o,
                   const float* __restrict__ partial_lse,
                   uint16_t* __restrict__ out,
                   int total_q_rows, int n_head_q, int num_splits, long long o_row_stride)
@@ -798,6 +831,21 @@ attn_merge_kernel(const float* __restrict__ partial_o,
         if (w > 0.0f) acc += w * po_base[(long long)sp * HD + d];
     }
     dst[d] = f32_to_bf16(acc);
+}
+
+template <int HD, typename Chain = void>
+__global__ void __launch_bounds__(HD)
+attn_merge_kernel(const float* __restrict__ partial_o,
+                  const float* __restrict__ partial_lse, uint16_t* __restrict__ out,
+                  int total_q_rows, int n_head_q, int num_splits, long long o_row_stride)
+{
+#ifdef RAD_CDNA2
+    if constexpr (std::is_same_v<Chain, r4dchain>) gen_chain_wait();
+#endif
+    attn_merge_body<HD>(partial_o, partial_lse, out, total_q_rows, n_head_q, num_splits, o_row_stride);
+#ifdef RAD_CDNA2
+    if constexpr (std::is_same_v<Chain, r4dchain>) gen_chain_done();
+#endif
 }
 
 int choose_splits(int num_seqs, int q_len, int n_head_kv, int max_ctx, int window, int cfg_splits)
@@ -983,17 +1031,34 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     const dim3 block(kNThreads);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
+#ifdef RAD_CDNA2
+    constexpr bool chain_geometry = HD == 256 && (GQA == 4 || GQA == 8);
+    const bool chained = chain_geometry && kv_kind == 0 && !ahead && total_q <= 4 &&
+                         cdna2_chain_requested(a);
+#endif
     auto launch_dec = [&](auto pbc) {
         constexpr int PBV = decltype(pbc)::value;
-        if (kv_kind == 0)
-            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV>)), grid, block, s,
-                         (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
-                         (const int32_t*)cdna_p(Seq), nullptr, nullptr,
-                         CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
-                         partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
-                         q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
-        else if (kv_kind == 1)
+        if (kv_kind == 0) {
+            auto launch_bf16 = [&](auto tag) {
+                using Chain = decltype(tag);
+                CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV, Chain>)), grid, block, s,
+                             (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
+                             (const int32_t*)cdna_p(Seq), nullptr, nullptr,
+                             CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
+                             partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
+                             q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
+                             sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+            };
+#ifdef RAD_CDNA2
+            if constexpr (chain_geometry) {
+                if (chained) {
+                    launch_bf16(r4dchain{});
+                    return;
+                }
+            }
+#endif
+            launch_bf16(std::false_type{});
+        } else if (kv_kind == 1)
             CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 1, PBV>)), grid, block, s,
                          (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
                          (const int32_t*)cdna_p(Seq),
@@ -1017,9 +1082,17 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
 
     if (num_splits > 1) {
         const dim3 mgrid((unsigned)(total_q * n_head_q)), mblock(HD);
-        CDNA_KLAUNCH(CDNA_KNAME((attn_merge_kernel<HD>)), mgrid, mblock, s,
-                     partial_o, partial_lse, (uint16_t*)cdna_p(Out),
-                     (int)total_q, n_head_q, num_splits, o_ld);
+        auto launch_merge = [&](auto tag) {
+            using Chain = decltype(tag);
+            CDNA_KLAUNCH(CDNA_KNAME((attn_merge_kernel<HD, Chain>)), mgrid, mblock, s,
+                         partial_o, partial_lse, (uint16_t*)cdna_p(Out),
+                         (int)total_q, n_head_q, num_splits, o_ld);
+        };
+#ifdef RAD_CDNA2
+        if (chained) launch_merge(r4dchain{});
+        else
+#endif
+            launch_merge(std::false_type{});
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

@@ -11,6 +11,8 @@
 #include "rad_row_macros.h"
 
 #ifdef RAD_CDNA2
+#include "cdna2_variants.h"
+
 static constexpr char kPluginName[] = "libcdna2";
 static constexpr char kPluginDescription[] =
     "AMD CDNA2 (gfx90a) Wave64 kernels with native BF16 projection and exact TP2/TP4 collectives";
@@ -1001,6 +1003,17 @@ extern "C" int rad_kernel_collective(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
     return k && (k->init == cdna_collective_init || k->init == cdna_collective_host_init);
+}
+
+extern "C" int rad_kernel_chain(int i)
+{
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k || !cdna2_variant_enabled(Cdna2Variant::Chain)) return 0;
+    for (const char* name : { "hc_read_bf16", "hc_write_read_bf16",
+                              "attn_paged_bf16_h256_gqa4", "attn_paged_bf16_h256_gqa8",
+                              "attn_paged_qrow_bf16_h256_gqa4", "attn_paged_qrow_bf16_h256_gqa8" })
+        if (std::strcmp(k->name, name) == 0) return 2;
+    return 0;
 }
 #endif
 

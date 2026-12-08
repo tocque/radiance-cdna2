@@ -30,6 +30,7 @@
 #include "cdna_launch.h"
 #include "rad_planes.h"
 #if defined(RAD_CDNA2)
+#include "cdna2_chain.h"
 #include "cdna2_mfma.h"
 #endif
 
@@ -89,9 +90,11 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x))
 #if defined(RAD_CDNA2)
 /* Decode uses one wave per output rather than a 16-token matrix tile. Each wave reads BF16
  * directly and fuses its epilogue, keeping the same rounding at SiLU, sigmoid, and the mix. */
+template <typename Chain>
 __global__ void hc_down_bf16_small_kernel(const uint16_t* N, const uint16_t* down, uint16_t* d,
                                           int hn, int lr, int64_t weight_ld, float inv_hc)
 {
+    if constexpr (Chain::on) gen_chain_wait();
     const int lane = threadIdx.x & (kWave - 1);
     const int row = blockIdx.y;
     const int out = blockIdx.x * 2 + threadIdx.x / kWave;
@@ -100,12 +103,15 @@ __global__ void hc_down_bf16_small_kernel(const uint16_t* N, const uint16_t* dow
         const float v = sum * inv_hc;
         d[(int64_t)row * lr + out] = to_bf16(v * sigm(v));
     }
+    if constexpr (Chain::on) gen_chain_done();
 }
 
+template <typename Chain>
 __global__ void hc_up_mix_bf16_small_kernel(const uint16_t* d, const uint16_t* up,
                                             const uint16_t* N, uint16_t* x, int n, int hc,
                                             int lr, int64_t weight_ld, int64_t xrow)
 {
+    if constexpr (Chain::on) gen_chain_wait();
     const int lane = threadIdx.x & (kWave - 1);
     const int row = blockIdx.y;
     const int channel = blockIdx.x * 4 + threadIdx.x / kWave;
@@ -118,6 +124,7 @@ __global__ void hc_up_mix_bf16_small_kernel(const uint16_t* d, const uint16_t* u
         if (lane == 0) acc = fmaf(bfv(to_bf16(sigm(gate))), bfv(norms[i]), acc);
     }
     if (lane == 0) x[row * xrow + channel] = to_bf16(acc / (float)hc);
+    if constexpr (Chain::on) gen_chain_done();
 }
 #endif
 
@@ -139,11 +146,17 @@ __device__ __forceinline__ float block_sum(float v, float* red)
 }
 
 /* Per row: the grouped norm into N (bf16, scratch), and the inject gates. */
+#if defined(RAD_CDNA2)
+template <typename Chain>
+#endif
 __global__ void __launch_bounds__(256)
 hc_norm_kernel(const uint16_t* __restrict__ h, long long hrow, const void* __restrict__ w, int wf32,
                const uint16_t* __restrict__ injw, long long injw_ld, uint16_t* __restrict__ N,
                uint16_t* __restrict__ inj, long long inj_ld, int n, int hc, float eps, float wadd)
 {
+#if defined(RAD_CDNA2)
+    if constexpr (Chain::on) gen_chain_wait();
+#endif
     __shared__ float red[4];
     __shared__ float s_sc[kMaxHc];
     const int r = (int)blockIdx.x, tid = (int)threadIdx.x;
@@ -180,6 +193,9 @@ hc_norm_kernel(const uint16_t* __restrict__ h, long long hrow, const void* __res
             if (tid == 0) inj[(long long)r * inj_ld + s] = to_bf16(2.0f * sigm(t / (float)hc));
         }
     }
+#if defined(RAD_CDNA2)
+    if constexpr (Chain::on) gen_chain_done();
+#endif
 }
 
 
@@ -681,23 +697,34 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
     }
     for (long long r0 = 0; !small && r0 < rows; r0 += R) {
         const int rc = (int)(rows - r0 < R ? rows - r0 : R);
-        CDNA_KLAUNCH(hc_norm_kernel, dim3((unsigned)rc), dim3(256), st,
-                     (const uint16_t*)h->data + r0 * hrow, hrow, w->data, w->dtype == RAD_F32 ? 1 : 0,
-                     injw ? (const uint16_t*)injw->data : nullptr, injw_ld, Nb,
-                     inj ? (uint16_t*)inj->data + r0 * inj_ld : nullptr, inj_ld, (int)n, (int)hc,
-                     eps, wadd);
+#define HC_NORM(kernel) \
+        CDNA_KLAUNCH(kernel, dim3((unsigned)rc), dim3(256), st, \
+                     (const uint16_t*)h->data + r0 * hrow, hrow, w->data, w->dtype == RAD_F32 ? 1 : 0, \
+                     injw ? (const uint16_t*)injw->data : nullptr, injw_ld, Nb, \
+                     inj ? (uint16_t*)inj->data + r0 * inj_ld : nullptr, inj_ld, (int)n, (int)hc, \
+                     eps, wadd)
 #if defined(RAD_CDNA2)
         if (rc <= 4 && n % 4 == 0 && down->dtype == RAD_BF16 && up->dtype == RAD_BF16) {
-            CDNA_KLAUNCH(hc_down_bf16_small_kernel, dim3((unsigned)(lr / 2), (unsigned)rc),
-                         dim3(2 * kWave), st, Nb, static_cast<const uint16_t*>(down->data), db,
-                         (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
-            CDNA_KLAUNCH(hc_up_mix_bf16_small_kernel, dim3((unsigned)(n / 4), (unsigned)rc),
-                         dim3(4 * kWave), st, db, static_cast<const uint16_t*>(up->data), Nb,
-                         static_cast<uint16_t*>(x->data) + r0 * xrow, (int)n, (int)hc, (int)lr,
-                         up->stride[0], xrow);
+            auto launch_read = [&](auto tag) {
+                using Chain = decltype(tag);
+                HC_NORM(hc_norm_kernel<Chain>);
+                CDNA_KLAUNCH(hc_down_bf16_small_kernel<Chain>, dim3((unsigned)(lr / 2), (unsigned)rc),
+                             dim3(2 * kWave), st, Nb, static_cast<const uint16_t*>(down->data), db,
+                             (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
+                CDNA_KLAUNCH(hc_up_mix_bf16_small_kernel<Chain>, dim3((unsigned)(n / 4), (unsigned)rc),
+                             dim3(4 * kWave), st, db, static_cast<const uint16_t*>(up->data), Nb,
+                             static_cast<uint16_t*>(x->data) + r0 * xrow, (int)n, (int)hc, (int)lr,
+                             up->stride[0], xrow);
+            };
+            if (rows <= 4 && !q && !rq && cdna2_chain_requested(a)) launch_read(r4dchain{});
+            else launch_read(GenUnchained{});
             continue;
         }
+        HC_NORM(hc_norm_kernel<GenUnchained>);
+#else
+        HC_NORM(hc_norm_kernel);
 #endif
+#undef HC_NORM
         int e = hc_gemm(Nb, *down, Db, rc, (int)lr, (int)hn, s);
         if (e != RAD_OK) return CDNA_NO(e);
         const int tot = rc * (int)lr;
