@@ -41,6 +41,38 @@ constexpr size_t kMinTwoShotBytes = 4 * 1024;
 constexpr size_t kMaxTwoShotBytes = 512 * 1024;
 constexpr size_t kMaxDoubleBufferedBytes = 2 * 1024 * 1024;
 constexpr char kKfdNodes[] = "/sys/class/kfd/kfd/topology/nodes";
+constexpr unsigned kPrefetchThreads = 128;
+constexpr size_t kPrefetchStride = 64;
+
+__device__ __forceinline__ void prefetch_weight(const uint8_t* weight, size_t lines)
+{
+    const size_t thread = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t threads = (size_t)gridDim.x * blockDim.x;
+    unsigned keep = 0;
+#pragma unroll 4
+    for (size_t line = thread; line < lines; line += threads)
+        keep ^= weight[line * kPrefetchStride];
+    asm volatile("" :: "v"(keep));
+}
+
+// Distinct entry points identify the three read-ahead sites in an AQL trace.
+__global__ void __launch_bounds__(kPrefetchThreads)
+cdna2_prefetch_gdn_kernel(const uint8_t* weight, size_t lines)
+{
+    prefetch_weight(weight, lines);
+}
+
+__global__ void __launch_bounds__(kPrefetchThreads)
+cdna2_prefetch_attn_kernel(const uint8_t* weight, size_t lines)
+{
+    prefetch_weight(weight, lines);
+}
+
+__global__ void __launch_bounds__(kPrefetchThreads)
+cdna2_prefetch_router_kernel(const uint8_t* weight, size_t lines)
+{
+    prefetch_weight(weight, lines);
+}
 
 int kfd_node(int device)
 {
@@ -778,6 +810,45 @@ int launch_hc(const RadArgs* a, RadStream stream, const HcTile& h, const GatherI
 }
 
 } // namespace
+
+extern "C" int cdna2_rad_weight_prefetch(const RadArgs* a, RadStream stream)
+{
+    const RadTensor* weight = cdna_opt(a, 0);
+    if (!weight || !weight->data) return CDNA_NO(RAD_E_INVAL);
+    if (!weight->rank || weight->rank > RAD_MAX_RANK) return CDNA_NO(RAD_E_SHAPE);
+    const int bits = rad_dtype_bits(weight->dtype);
+    if (bits <= 0) return CDNA_NO(RAD_E_DTYPE);
+    int64_t elements = 1;
+    const int64_t max_elements = (INT64_MAX - 7) / bits;
+    for (int i = (int)weight->rank - 1; i >= 0; --i) {
+        const int64_t dim = weight->shape[i];
+        if (dim <= 0 || dim > max_elements / elements) return CDNA_NO(RAD_E_SHAPE);
+        if (dim != 1 && weight->stride[i] != elements) return CDNA_NO(RAD_E_STRIDE);
+        elements *= dim;
+    }
+    const int64_t bytes = std::min<int64_t>(cdna_geti_or(a, "bytes", 0),
+                                            rad_dtype_bytes(weight->dtype, elements));
+    const long long blocks = cdna_geti_or(a, "blocks", 16);
+    const char* site = cdna_gets(a, "site");
+    if (bytes <= 0 || blocks < 1 || blocks > 1024 || !site) return CDNA_NO(RAD_E_INVAL);
+
+    const auto* data = static_cast<const uint8_t*>(weight->data);
+    // A byte read lets a partial final line stay inside the declared weight.
+    const size_t lines = (size_t(bytes) + kPrefetchStride - 1) / kPrefetchStride;
+    const dim3 grid((unsigned)std::min<size_t>(blocks, (lines + kPrefetchThreads - 1) / kPrefetchThreads));
+    const dim3 block(kPrefetchThreads);
+    const auto s = (hipStream_t)(uintptr_t)stream;
+    if (std::strcmp(site, "gdn") == 0) {
+        CDNA_KLAUNCH(cdna2_prefetch_gdn_kernel, grid, block, s, data, lines);
+    } else if (std::strcmp(site, "attn") == 0) {
+        CDNA_KLAUNCH(cdna2_prefetch_attn_kernel, grid, block, s, data, lines);
+    } else if (std::strcmp(site, "router") == 0) {
+        CDNA_KLAUNCH(cdna2_prefetch_router_kernel, grid, block, s, data, lines);
+    } else {
+        return CDNA_NO(RAD_E_INVAL);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
 
 extern "C" int cdna_collective_init(const RadParam* p, int n_p, int rank, int world, void** out)
 {

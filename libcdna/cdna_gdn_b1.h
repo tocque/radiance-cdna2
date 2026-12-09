@@ -7,6 +7,7 @@ namespace {
 
 constexpr int kGdnB1ModelHeads = 32;
 constexpr int kGdnB1Group = 2;
+constexpr unsigned kGdnB1PrefetchLineBytes = 64;
 
 struct GdnB1Conv {
     const uint16_t* x;
@@ -228,6 +229,25 @@ template <int Heads>
 __global__ __launch_bounds__(kTHR)
 void gdn_conv_recurrent_b1_per_head_kernel(const GdnRuArgs p, const GdnB1Conv c, unsigned* arrivals)
 {
+    gdn_conv_recurrent_b1_body<Heads, true>(p, c, arrivals);
+}
+
+template <int Heads>
+__global__ __launch_bounds__(kTHR)
+void gdn_conv_recurrent_b1_per_head_prefetch_kernel(const GdnRuArgs p, const GdnB1Conv c,
+                                                    unsigned* arrivals,
+                                                    const uint8_t* out_w, size_t lines)
+{
+    // Keep the extra workgroups out of the per-head state and arrival protocol.
+    if (blockIdx.x >= Heads) {
+        const size_t begin = (blockIdx.x - Heads) * kTHR + threadIdx.x;
+        const size_t step = (gridDim.x - Heads) * kTHR;
+        unsigned value = 0;
+        for (size_t line = begin; line < lines; line += step)
+            value ^= out_w[line * kGdnB1PrefetchLineBytes];
+        asm volatile("" : : "v"(value));
+        return;
+    }
     gdn_conv_recurrent_b1_body<Heads, true>(p, c, arrivals);
 }
 

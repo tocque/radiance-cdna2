@@ -82,7 +82,10 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <cerrno>
+#include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -140,6 +143,15 @@ constexpr int64_t kPrefetchBlocksVerify = 32;
  * takes the memory from the connection's own. */
 constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
 
+static int64_t prefetch_env(const char* name, int64_t fallback) {
+    const char* value = std::getenv(name);
+    if (!value) return fallback;
+    int64_t count = 0;
+    const char* end = value + std::strlen(value);
+    const auto parsed = std::from_chars(value, end, count);
+    return parsed.ec == std::errc{} && parsed.ptr == end && count >= 0 ? count : fallback;
+}
+
 struct Layer {
     int          full = 0;
     HyperConn    hc_mix;     /* in front of the attention or the delta net */
@@ -161,6 +173,7 @@ struct Layer {
     rad_op       op_pf_router = 0;
     /* The same at a verify step's workgroup count (kPrefetchBlocksVerify), from kVerifyRows rows. */
     rad_op       op_pf_router_v = 0;
+    bool         pf_router_lane1 = false;
 };
 
 /* A per-layer source name: the checkpoint's Hugging Face spelling under the layer prefix `pre`,
@@ -660,6 +673,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         GdnQ::Config& gc = m.gcfg;
         gc.fuse_input_ab = true;
+        if (!ctx->weight_prefetch_off && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
+            const auto positive_env = [](const char* name, int64_t fallback) {
+                const char* value = std::getenv(name);
+                if (!value || !*value) return fallback;
+                char* end = nullptr;
+                errno = 0;
+                const long long parsed = std::strtoll(value, &end, 10);
+                return !errno && end != value && !*end && parsed > 0 ? (int64_t)parsed : fallback;
+            };
+            gc.fused_prefetch_bytes = positive_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES", 0);
+            gc.fused_prefetch_blocks = positive_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS", 8);
+        }
         const int64_t nk = meta_int2(meta, "qwen4exp.ssm.key_head_count",
                                      "linear_num_key_heads", 0);
         const int64_t nv = meta_int2(meta, "qwen4exp.ssm.value_head_count",
@@ -1847,27 +1872,51 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the delta nets' out projections, read beside their decode recurrent updates
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
      * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
-    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+    if (g.world > 1 && !ctx->weight_prefetch_off) {
+        const bool cdna2 = rad_op_declared(b, "cdna2_weight_prefetch");
+        const int64_t gdn_bytes = cdna2 ? prefetch_env("RADIANCE_CDNA2_PREFETCH_GDN_BYTES", 0) : 0;
+        const int64_t attn_bytes = cdna2 ? prefetch_env("RADIANCE_CDNA2_PREFETCH_ATTN_BYTES", 0) : 0;
+        const int64_t router_bytes = cdna2 ? prefetch_env("RADIANCE_CDNA2_PREFETCH_ROUTER_BYTES", 0) : 0;
+        const int64_t configured_blocks = prefetch_env("RADIANCE_CDNA2_PREFETCH_BLOCKS", 16);
+        const int64_t cdna2_blocks = configured_blocks > 0 && configured_blocks <= 1024
+            ? configured_blocks : 16;
+        const bool cdna2_lane1 = prefetch_env("RADIANCE_CDNA2_PREFETCH_LANE1", 0) == 1;
+        auto weight_read = [&](rad_weight w, const char* site, int64_t bytes,
+                               int64_t legacy_bytes) -> rad_op {
+            if (!w) return 0;
+            if (bytes > 0)
+                return RAD_OP_OPT(b, "cdna2_weight_prefetch",
+                                  RAD_PARAMS(RAD_INT("bytes", bytes), RAD_INT("blocks", cdna2_blocks),
+                                             RAD_STR("site", site)), RAD_WEIGHTS(w));
+            return decl_prefetch(b, w, legacy_bytes);
+        };
         for (Layer& lay : m.layers) {
             if (lay.full) {
-                lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes);
-                lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
-                                                   kPrefetchBlocksVerify);
+                lay.attn.op_pf_o = weight_read(lay.attn.o.w, "attn", attn_bytes, kAttnOutPrefetchBytes);
+                if (!attn_bytes)
+                    lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
+                                                      kPrefetchBlocksVerify);
                 lay.attn.pf_o_v_rows = kVerifyRows;
+                lay.attn.pf_o_decode_only = attn_bytes > 0;
+                lay.attn.pf_o_lane1 = attn_bytes > 0 && cdna2_lane1;
                 continue;
             }
-            lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes);
+            lay.gdn.op_pf_out   = weight_read(lay.gdn.out.w, "gdn", gdn_bytes, kGdnOutPrefetchBytes);
             lay.gdn.pf_out_rows = kPrefetchRows;
             lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
-            lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
-                                                  kPrefetchBlocksVerify);
+            lay.gdn.pf_out_lane1 = gdn_bytes > 0 && cdna2_lane1;
+            if (!gdn_bytes)
+                lay.gdn.op_pf_out_v = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
+                                                   kPrefetchBlocksVerify);
             lay.gdn.pf_out_v_rows = kVerifyRows;
         }
         for (Layer& lay : m.layers) {
             if (!lay.mlp.w_router) continue;
-            lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
-            lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
-                                               kPrefetchBlocksVerify);
+            lay.op_pf_router = weight_read(lay.mlp.w_router, "router", router_bytes, kRouterPrefetchBytes);
+            lay.pf_router_lane1 = router_bytes > 0 && cdna2_lane1;
+            if (!router_bytes)
+                lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
+                                                  kPrefetchBlocksVerify);
         }
     }
 
@@ -2391,7 +2440,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (batch->phase == RAD_PHASE_DECODE)
             prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                     : l.op_pf_router,
-                            l.mlp.w_router, T);
+                            l.mlp.w_router, T, l.pf_router_lane1);
         wdefer(l.hc_mix);
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);

@@ -880,9 +880,9 @@ constexpr int64_t kPrefetchRows = 16;
  * would read in series on lane 0, so elsewhere the read goes on lane 1, behind a join from lane
  * 0. */
 inline bool prefetch_lane0() { return rad_chain_on() != 0; }
-inline void prefetch_beside(RadCtx* c, rad_op op, rad_weight w, int64_t T) {
+inline void prefetch_beside(RadCtx* c, rad_op op, rad_weight w, int64_t T, bool force_lane1 = false) {
     if (!op || T > kPrefetchRows) return;
-    if (prefetch_lane0()) {
+    if (prefetch_lane0() && !force_lane1) {
         RAD_ISSUE(c, op, RAD_W(w));
         return;
     }

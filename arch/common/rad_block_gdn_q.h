@@ -65,6 +65,7 @@ struct GdnQ {
         int64_t n_head_k_all = 0, n_head_v_all = 0;
         /* Let a backend combine the separate plain BF16 input and a|b GEMMs. */
         bool    fuse_input_ab = false;
+        int64_t fused_prefetch_bytes = 0, fused_prefetch_blocks = 8;
         bool    uneven() const { return k_first >= 0; }
 
         int64_t k_dim()    const { return n_head_k * head_k; }
@@ -136,6 +137,7 @@ struct GdnQ {
      * convolution in the recurrent update's prologue. The pair is declared either way; cr_rows is
      * the widest decode window the fold serves. */
     rad_op  op_cr = 0;
+    rad_op  op_cr_prefetch = 0;
     /* Whether op_cr writes the out projection's codes; otherwise q_o follows it. */
     bool    cr_codes = false;
     int64_t cr_rows = 0;
@@ -156,6 +158,7 @@ struct GdnQ {
      * every step takes op_pf_out. */
     rad_op  op_pf_out_v = 0;
     int64_t pf_out_v_rows = 0;
+    bool    pf_out_lane1 = false;
     rad_op op_ar = 0, op_add = 0;
     /* The next block absorbs this block's closing all-reduce (see rad_block_attn_gated_q.h). */
     bool ar_out = false;
@@ -535,6 +538,20 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
                              cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
+    if (cfg.fused_prefetch_bytes > 0 && cr_rows > 0 && g.max_spec == 0 && !cr_codes &&
+        g.act_dtype == RAD_BF16 && out.w_dtype == RAD_BF16 && !out.plain_bf16_view &&
+        out.w && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
+        op_cr_prefetch = rw(b, RAD_OP_OPT(b, "gdn_conv_recurrent_prefetch",
+                               RAD_PARAMS(RAD_INT("q_len", 1), RAD_INT("head_k", cfg.head_k),
+                                          RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
+                                          RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                          RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
+                                          RAD_STR("state_form", "per_candidate"),
+                                          RAD_INT("bytes", cfg.fused_prefetch_bytes),
+                                          RAD_INT("blocks", cfg.fused_prefetch_blocks)),
+                               RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm, out.w)),
+                            {w.in.x, w.ab}, {w.o.x});
+    }
 
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
@@ -601,7 +618,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         praw(batch->cu_seqlens, RAD_I32, D + 1),
                         brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
             if (z_late) RAD_ISSUE(c, op_z, brows(w.h.x, T), RAD_W(w_z), brows(w.z, T));
-            if (op_pf_out && z_late && D <= pf_out_seqs) prefetch_beside(c, op_pf_out, out.w, T);
+            if (op_pf_out && z_late && D <= pf_out_seqs)
+                prefetch_beside(c, op_pf_out, out.w, T, pf_out_lane1);
             RAD_ISSUE_N(c, op_recur, qd,
                         brows(w.q, DT), brows(w.k, DT), brows(w.v, DT),
                         bcol(w.in.x, conv_dim, H, DT), bcol(w.in.x, conv_dim + H, H, DT),
@@ -737,15 +755,18 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t P  = S - D;
     const int64_t PT = T - DT;
     const int64_t in_w = conv_dim + v_dim;      /* w.in.x's declared row width */
+    const bool use_cr_prefetch = op_cr_prefetch && batch->phase == RAD_PHASE_DECODE &&
+        D == 1 && P == 0 && T == 1 && qd == 1 &&
+        batch->n_spec == 0 && batch->draft_pass == 0 && !batch->spec_parent;
 
     /* The recurrent update at decode heights runs one workgroup per (sequence, head) and leaves the
      * card's memory mostly idle, so the out-projection's weight is read into the on-die cache
      * beside it: in front of the update on lane 0 where launches chain (the read's chained form
      * holds nothing behind it), else on the second lane behind a join from lane 0 (as
      * prefetch_beside). */
-    if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
+    if (!use_cr_prefetch && op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
         const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
-        if (prefetch_lane0()) {
+        if (prefetch_lane0() && !pf_out_lane1) {
             RAD_ISSUE(c, pf, RAD_W(out.w));
         } else {
             if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
@@ -769,7 +790,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     praw(batch->spec_parent, RAD_I32, DT));
         if (w.o.cq() && !cr_codes) q_o.step(c, T, 0, DT);
     } else if (D > 0 && op_cr && qd <= cr_rows) {
-        RAD_ISSUE_N(c, op_cr, qd,
+        const RadOperand args[] = {
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
                     bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
@@ -778,7 +799,11 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
                     bcol(w.in.x, conv_dim, v_dim, DT), RAD_W(w_out_norm), brows(w.o.x, DT),
                     cr_codes ? brows(w.o.cq(), DT) : RAD_NONE,
-                    cr_codes ? brows(w.o.cs(), DT) : RAD_NONE);
+                    cr_codes ? brows(w.o.cs(), DT) : RAD_NONE,
+                    use_cr_prefetch ? RAD_W(out.w) : RAD_NONE,
+        };
+        const int arg_count = (int)(sizeof args / sizeof *args) - (use_cr_prefetch ? 0 : 1);
+        rad_issue(c, use_cr_prefetch ? op_cr_prefetch : op_cr, args, arg_count, qd);
         if (w.o.cq() && !cr_codes) q_o.step(c, T, 0, DT);
     } else if (D > 0) {
         RAD_ISSUE_N(c, op_conv_update, qd,

@@ -10,7 +10,7 @@
 #if defined(RAD_CDNA2)
 #include "cdna2_variants.h"
 
-int cdna_try_gdn_conv_recurrent_b1(const RadArgs*, const RadArgs*, RadStream);
+int cdna_try_gdn_conv_recurrent_b1(const RadArgs*, const RadArgs*, RadStream, const RadArgs*);
 #endif
 
 namespace {
@@ -32,7 +32,7 @@ extern "C" int64_t cdna_rad_gdn_conv_recurrent_update_scratch(const RadArgs* a)
     return (int64_t)(rows > 0 ? rows : 1024) * stage_cols(p, n_p) * 2 + 256;
 }
 
-extern "C" int cdna_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream stream)
+static int gdn_conv_recurrent_update(const RadArgs* a, RadStream stream, [[maybe_unused]] bool prefetch)
 {
     if (!a || a->n_t < 16) return CDNA_NO(RAD_E_INVAL);
     const RadTensor* x = cdna_opt(a, 0);
@@ -81,7 +81,7 @@ extern "C" int cdna_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream st
 #if defined(RAD_CDNA2)
     // The resolved q_len can describe a whole dispatch band. T is the actual row count.
     if (T == 1 && cdna2_variant_enabled(Cdna2Variant::GdnFusedB1)) {
-        const int rc = cdna_try_gdn_conv_recurrent_b1(&ca, &ra, stream);
+        const int rc = cdna_try_gdn_conv_recurrent_b1(&ca, &ra, stream, prefetch ? a : nullptr);
         if (rc != RAD_E_UNSUPPORTED) return rc;
     }
 #endif
@@ -89,3 +89,15 @@ extern "C" int cdna_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream st
     if (rc != RAD_OK) return rc;
     return cdna_rad_gdn_recurrent_update(&ra, stream);
 }
+
+extern "C" int cdna_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream stream)
+{
+    return gdn_conv_recurrent_update(a, stream, false);
+}
+
+#if defined(RAD_CDNA2)
+extern "C" int cdna_rad_gdn_conv_recurrent_prefetch(const RadArgs* a, RadStream stream)
+{
+    return gdn_conv_recurrent_update(a, stream, true);
+}
+#endif

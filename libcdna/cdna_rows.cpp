@@ -94,7 +94,24 @@ static const RadConstraint cGdnChunkScan[] = { C_EQ("head_k", 128), C_EQ("head_v
 static const RadConstraint cGdnConvRecurrent[] = {
     C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_GE("q_len", 1)
 };
+#ifdef RAD_CDNA2
+static const RadConstraint cGdnConvRecurrentPrefetch[] = {
+    C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("q_len", 1),
+    C_GE("bytes", 1), C_GE("blocks", 1), C_LE("blocks", 1024),
+};
+#endif
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
+#ifdef RAD_CDNA2
+static const RadConstraint cCdna2WeightPrefetch[] = {
+    C_GE("bytes", 1), C_IN("site", "gdn attn router"),
+};
+
+static int cdna2_prefetch_layout(const RadParam*, int, int, const RadEncoding*, const int*,
+                                 const RadTensor*, int, RadLayout*)
+{
+    return RAD_LAYOUT_ANY;
+}
+#endif
 static const RadConstraint cGemmNtBias[]    = { C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1) };
 static const RadConstraint cAttnDenseBf16[] = {
     C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 1152), C_GE("gqa", 1)
@@ -462,6 +479,16 @@ static const RadKernelInfo kKernels[] = {
 #endif
       cdna_rad_gdn_conv_recurrent_update, cdna_rad_gdn_conv_recurrent_update_scratch,
       nullptr, nullptr, nullptr },
+#ifdef RAD_CDNA2
+    { "gdn_conv_recurrent_prefetch_bf16", "gdn_conv_recurrent_prefetch", "gdn",
+      "single-row per-head GDN recurrence with independent output-weight prefetch workgroups",
+      "conv width 4, head_k/head_v 128, q_len 1",
+      "as gdn_conv_recurrent_update, with a trailing dense BF16 output weight",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnConvRecurrentPrefetch), NOTUNE,
+      cdna2_gdn_per_head_init, cdna2_gdn_per_head_fini,
+      cdna_rad_gdn_conv_recurrent_prefetch, cdna_rad_gdn_conv_recurrent_update_scratch,
+      nullptr, nullptr, nullptr },
+#endif
     { "gdn_recurrent_update_k128_v128_bf16", "gdn_recurrent_update", "gdn",
       "gdn decode recurrence with the folded gated RMS norm; per_candidate and anchor state forms",
       "head_k/head_v 128, any value/key head ratio, padded paged state; anchor windows past 16 "
@@ -972,6 +999,13 @@ static const RadKernelInfo kKernels[] = {
       "world_size=2 or 4", "flat or row-interleaved x -> y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cAllGatherHost), NOTUNE,
       cdna_collective_host_init, cdna_collective_fini, cdna_rad_all_gather, nullptr, nullptr, nullptr, nullptr },
+    { "cdna2_weight_prefetch", "cdna2_weight_prefetch", "misc",
+      "Read ahead into the local gfx90a cache with no output or scratch",
+      "Dense weight storage, one byte read per 64 bytes of the bounded prefix",
+      "Any known stored element width",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2WeightPrefetch), NOTUNE,
+      nullptr, nullptr, cdna2_rad_weight_prefetch,
+      nullptr, cdna2_prefetch_layout, nullptr, nullptr },
     /* Keep the optional rows last, with the collective rows first in dependency order. */
     { "cdna2_ar_hc_write", "ar_hc_write", "norm",
       "exact all-reduce in rank order followed by the gated residual write",

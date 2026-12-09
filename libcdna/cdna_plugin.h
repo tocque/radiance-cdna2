@@ -21,6 +21,8 @@ int cdna_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 #ifdef RAD_CDNA2
 int cdna_rad_gdn_input_ab_bf16(const RadArgs*, RadStream);
 int cdna_shape_gdn_input_ab(const RadParam*, int, int, RadOpdDesc*);
+int cdna2_rad_weight_prefetch(const RadArgs*, RadStream);
+int cdna_rad_gdn_conv_recurrent_prefetch(const RadArgs*, RadStream);
 int cdna_rad_moe_gemm_silu_bf16(const RadArgs*, RadStream);
 int cdna_shape_moe_gemm_silu(const RadParam*, int, int, RadOpdDesc*);
 int cdna2_hc_collective_init(const RadParam*, int, int, int, void**);

@@ -73,6 +73,23 @@ explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 | `lm-head-b1` | Plain BF16 single-row vocabulary projection at width 2048. Preloads the activation, uses a fixed-width reduction and streams the weights independently of the `gemm` variant |
 | `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for Qwen4 TP2/TP4, up to four token rows. Keeps the two BF16 projection roundings and requires `moe` |
 
+### Experimental CDNA2 weight prefetch
+
+To prefetch the first 256 KiB of each GDN output projection on a second launch lane, set
+`RADIANCE_CDNA2_PREFETCH_GDN_BYTES=262144`, `RADIANCE_CDNA2_PREFETCH_BLOCKS=8` and
+`RADIANCE_CDNA2_PREFETCH_LANE1=1` before starting the server. The fused experiment uses
+`RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES=1048576` and
+`RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS=16`. It adds prefetch workgroups to the per-head
+recurrence dispatch for single-row BF16 decode with speculation disabled. The fused dispatch
+takes precedence when both experiments are enabled and the fused path is eligible.
+
+In MI250 BF16 B1 decode with 128- and 1024-token prompts, the standalone and fused configurations
+improved TP2 throughput by 0.89% and 0.68%, respectively. TP4 showed no repeatable whole-model
+gain. `RADIANCE_CDNA2_PREFETCH_ATTN_BYTES` and `RADIANCE_CDNA2_PREFETCH_ROUTER_BYTES` expose
+the standalone reader at the attention output and router. These sites are experimental as well.
+Leave the byte settings unset for the standard CDNA2 path. `--weight-prefetch off` disables both
+experiments.
+
 At TP4, add the following model option to try splitting BF16 routed experts across pairs of GCDs.
 Place ranks 0 and 1 on one MI250 module and ranks 2 and 3 on the other.
 

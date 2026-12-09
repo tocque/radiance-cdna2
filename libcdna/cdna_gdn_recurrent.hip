@@ -824,7 +824,8 @@ extern "C" void cdna2_gdn_per_head_fini(void* opaque)
     delete instance;
 }
 
-int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStream stream)
+int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStream stream,
+                                  const RadArgs* prefetch)
 {
     const int world = ra->world_size;
     if (world != 2 && world != 4) return RAD_E_UNSUPPORTED;
@@ -873,6 +874,31 @@ int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStre
     unsigned* arrivals = instance && instance->world == world ? instance->for_stream(stream) : nullptr;
     const dim3 block(kTHR);
     if (arrivals) {
+        if (prefetch) {
+            const RadTensor* out_w = cdna_opt(prefetch, 18);
+            const int64_t bytes = cdna_geti_or(prefetch, "bytes", 0);
+            const int64_t blocks = cdna_geti_or(prefetch, "blocks", 0);
+            if (out_w && out_w->dtype == RAD_BF16 && out_w->rank == 2 &&
+                out_w->shape[0] > 0 && out_w->shape[1] > 0 &&
+                out_w->stride[1] == 1 && out_w->stride[0] == out_w->shape[1] &&
+                out_w->shape[0] <= INT64_MAX / 2 / out_w->shape[1] &&
+                bytes > 0 && blocks > 0 && blocks <= 1024) {
+                const int64_t span = 2 * out_w->shape[0] * out_w->shape[1];
+                const size_t take = static_cast<size_t>(bytes < span ? bytes : span);
+                const size_t lines = 1 + (take - 1) / kGdnB1PrefetchLineBytes;
+                const size_t tiles = 1 + (lines - 1) / kTHR;
+                const auto count = static_cast<size_t>(blocks);
+                const dim3 grid(heads + (count < tiles ? count : tiles));
+                const auto* weight = static_cast<const uint8_t*>(out_w->data);
+                if (world == 4)
+                    CDNA_KLAUNCH(gdn_conv_recurrent_b1_per_head_prefetch_kernel<kGdnB1ModelHeads / 4>,
+                                 grid, block, s, p, conv, arrivals, weight, lines);
+                else
+                    CDNA_KLAUNCH(gdn_conv_recurrent_b1_per_head_prefetch_kernel<kGdnB1ModelHeads / 2>,
+                                 grid, block, s, p, conv, arrivals, weight, lines);
+                return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+            }
+        }
         const dim3 grid((unsigned)heads);
         if (world == 4)
             CDNA_KLAUNCH(gdn_conv_recurrent_b1_per_head_kernel<kGdnB1ModelHeads / 4>, grid, block, s, p, conv, arrivals);
