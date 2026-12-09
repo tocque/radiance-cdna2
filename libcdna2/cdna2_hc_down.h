@@ -16,8 +16,35 @@ __device__ __forceinline__ uint16_t cdna2_hc_down_epilogue(float sum)
     return f32_to_bf16(v * (1.0f / (1.0f + expf(-v))));
 }
 
-/* One independent workgroup per output channel. Each lane keeps its original
- * FMA sequence, unrolled to issue more independent loads. */
+/* One Wave64 per output channel. Load a group of terms before starting its
+ * dependent FMAs, keeping each lane's K sequence and the final reduction. */
+__global__ void __launch_bounds__(kWave)
+cdna2_hc_down_m1_kernel(const uint16_t* __restrict__ norms,
+                       const uint16_t* __restrict__ down,
+                       uint16_t* __restrict__ output, int64_t weight_ld)
+{
+    constexpr int kTerms = 32;
+    const int lane = threadIdx.x, out = blockIdx.x;
+    const auto* activation = norms + lane;
+    const auto* weights = down + out * weight_ld + lane;
+    float acc = 0.0f;
+#pragma nounroll
+    for (int k = 0; k < kHcDownInput; k += kTerms * kWave) {
+        float a[kTerms], w[kTerms];
+#pragma unroll
+        for (int j = 0; j < kTerms; ++j) {
+            a[j] = bf16_to_f32(activation[k + j * kWave]);
+            w[j] = bf16_to_f32(weights[k + j * kWave]);
+        }
+#pragma unroll
+        for (int j = 0; j < kTerms; ++j)
+            acc = __fmaf_rn(a[j], w[j], acc);
+    }
+    const float sum = wave_sum(acc);
+    if (lane == 0) output[out] = cdna2_hc_down_epilogue(sum);
+}
+
+/* One workgroup per output channel, reusing each weight across input rows. */
 template <int Rows>
 __global__ void __launch_bounds__(kWave)
 cdna2_hc_down_scalar_kernel(const uint16_t* __restrict__ norms,
@@ -93,7 +120,7 @@ inline void cdna2_hc_down(const uint16_t* norms, const uint16_t* down, uint16_t*
 {
     const dim3 grid(kHcDownOutput), block(kWave);
     switch (rows) {
-    case 1: CDNA_KLAUNCH(cdna2_hc_down_scalar_kernel<1>, grid, block, stream, norms, down, d, weight_ld); break;
+    case 1: CDNA_KLAUNCH(cdna2_hc_down_m1_kernel, grid, block, stream, norms, down, d, weight_ld); break;
     case 2: CDNA_KLAUNCH(cdna2_hc_down_packed_kernel<2>, grid, block, stream, norms, down, d, weight_ld); break;
     case 3: CDNA_KLAUNCH(cdna2_hc_down_scalar_kernel<3>, grid, block, stream, norms, down, d, weight_ld); break;
     case 4: CDNA_KLAUNCH(cdna2_hc_down_packed_kernel<4>, grid, block, stream, norms, down, d, weight_ld); break;

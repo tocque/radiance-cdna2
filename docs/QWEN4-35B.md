@@ -59,7 +59,7 @@ explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 | `chain` | Native BF16 hyper-connection read and h256 paged decode dispatches on AQL |
 | `hc-norm` | Unchained Qwen4 BF16 HC read with up to four rows. Assigns one wave to each RMS norm and injection gate |
 | `hc-norm-split` | Unchained Qwen4 BF16 HC read with up to four rows. Runs the four stream norms and the optional injection gates in separate dispatches. Takes precedence over `hc-norm` |
-| `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Pipelines scalar dot products for odd row counts and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
+| `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Batches scalar loads for a single row, reuses weights across three rows, and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
 | `hc-up` | Unchained Qwen4 BF16 HC up projection and mix with up to four rows. Uses one Wave64 per channel to compute its four gates in parallel in the original FP32 order |
 | `router` | One-wave stable local scatter for a single router row with at most 256 experts, 128 local experts, and top-k up to 8 |
 | `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
