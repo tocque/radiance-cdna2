@@ -138,6 +138,9 @@ struct MoeQ {
         const int32_t* expert_ids = nullptr;
         int64_t top_k        = 0;
         int64_t n_ff_exp     = 0;   /* one expert's intermediate width, per rank */
+        /* Optional intermediate-width span in each owned plain BF16 expert. A positive hi
+         * selects [lo, hi) of both gate/up row parts and the down projection's columns. */
+        int64_t bf16_ff_lo = 0, bf16_ff_hi = 0;
         /* This rank's slice of each routed expert when the width does not halve into whole fp8
          * scale blocks: expert e's intermediate columns [ff_lo[e % 2], ff_hi[e % 2]) in model
          * numbering, by parity. hi 0 is the even split (or none). `n_ff_exp` is then the wider
@@ -289,10 +292,9 @@ struct MoeQ {
          * reads it against the rotated int8 activations (dtype `i8a8h`, libr4d's moe_gemm_iqr).
          * Set with `expert_rot`. */
         int     expert_iqr   = 0;
-        /* Plain bf16 experts (no quantising recipe). Both GEMMs are `moe_gemm` over one table of
-         * whole experts with `silu_mul` between, and the shared arm follows the trunk
-         * (Geom::w_bf16). Not sliced by parity: each expert is served whole on its rank, which
-         * also keeps it one container run for the file tier. */
+        /* Plain BF16 experts (no quantising recipe). Both GEMMs use `moe_gemm` with `silu_mul`
+         * between, and the shared arm follows the trunk (Geom::w_bf16). Whole experts are a
+         * contiguous container read. Explicit bf16_ff spans use compact rank-local weights. */
         int     expert_bf16  = 0;
         /* llama.cpp's blocks (a GGUF's experts, imported as their type's planes; rad_ggml.h): whole
          * experts like bf16, read by `moe_gemm_ggml` against the bf16 activation. The type is each
@@ -874,6 +876,23 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     /* The expert slice must lie inside the model, or tokens routed past it are silently dropped. */
     if (c.expert_base < 0 || c.expert_base + c.n_expert > c.n_expert_all) return RAD_E_INVAL;
+    const bool bf16_width_shard = c.bf16_ff_lo != 0 || c.bf16_ff_hi != 0;
+    if (bf16_width_shard) {
+        if (!c.expert_bf16 || c.expert_ggml || c.calib || c.calib_exp_hook.fn ||
+            src.experts_gate_up_bias || src.experts_down_bias) {
+            fprintf(stderr, "radiance: layer %d: BF16 expert width shards require plain BF16 "
+                            "experts without projection biases or calibration taps\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (g.world <= 1 || c.bf16_ff_lo < 0 || c.bf16_ff_hi <= c.bf16_ff_lo ||
+            c.bf16_ff_hi > g.n_ff_all || c.bf16_ff_hi - c.bf16_ff_lo != c.n_ff_exp) {
+            fprintf(stderr, "radiance: layer %d: BF16 expert span [%lld, %lld) does not describe "
+                            "a shard of width %lld within %lld columns\n", l,
+                    (long long)c.bf16_ff_lo, (long long)c.bf16_ff_hi,
+                    (long long)c.n_ff_exp, (long long)g.n_ff_all);
+            return RAD_E_SHAPE;
+        }
+    }
     if (c.rows <= 0) c.rows = g.max_tok;
     /* A rank whose slice of the shared arm is empty (see Config) declares no arm, and the
      * all-reduce carries the others' share. */
@@ -1250,8 +1269,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return { s.cdt ? s.cdt : fe.plane[0].dtype, s.cplanes, s.sdt, s.sgk, s.splanes };
     };
     const EFmt ef[2] = { efmt_of(fmt[0], fenc[0]), efmt_of(fmt[1], fenc[1]) };
-    /* Under expert parallelism each owned expert is whole, so its weights are not sharded;
-     * RAD_SHARD_ROW would make the loader slice it again (and refuse). */
+    /* Whole-expert placement uses RAD_SHARD_NONE. Explicit BF16 spans let a group of ranks
+     * share the width of each expert in their owned range. */
     const bool ep = c.n_expert != c.n_expert_all;
     if (ep && split) {
         fprintf(stderr, "radiance: a rank either owns whole experts or a slice of every one; this "
@@ -1302,9 +1321,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_UNSUPPORTED;
         }
     }
-    const int  sh_row = ep ? RAD_SHARD_NONE : RAD_SHARD_ROW;
-    const int  sh_col = ep ? RAD_SHARD_NONE : RAD_SHARD_COL;
-    const int  n_parts = ep ? 0 : (int)gu;
+    const bool shard_expert = !ep || bf16_width_shard;
+    const int  sh_row = shard_expert ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+    const int  sh_col = shard_expert ? RAD_SHARD_COL : RAD_SHARD_NONE;
+    const int  n_parts = shard_expert ? (int)gu : 0;
     /* The scale grid: one per 128x128 tile for E4M3, one per row per 128 of K for 4-bit (per 32
      * for MXFP4). `sdiv` is how many weight rows or columns one scale covers along the split
      * dimension. */
@@ -1328,10 +1348,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     };
     const bool rot = c.expert_rot != 0;
     if (act_bf16()) {
-        /* ---- Plain bf16 experts: one table per projection of whole experts in expert order
-         * (`moe_gemm`, expert e at entry e), so the two loops must not be merged. Each expert is
-         * its own movement unit, and its container bytes are what the kernel reads, so the file
-         * tier can serve it directly.
+        /* ---- Plain BF16 experts: one table per projection in expert order (`moe_gemm`,
+         * expert e at entry e), so the two loops must not be merged. Each expert is its own
+         * movement unit. Width shards are loaded into compact rank-local weights.
          *
          * GGUF-block experts (expert_ggml) take the same tables declared at their codes' dtype and
          * logical extents, every plane selected, and `moe_gemm_ggml` with the projection's type:
@@ -1365,6 +1384,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                        edt[0], {gu * c.n_ff_exp, g.n_embd}, RAD_ACCESS_CONDITIONAL,
                                        sh_row, grp_expert_slot(l, (int)e, 0), 0, parts, n_parts);
             if (!w_gu[(size_t)e]) return RAD_E_INVAL;
+            if (bf16_width_shard)
+                RAD_ARCH_TRY(rad_weight_shard_span(b, w_gu[(size_t)e], c.bf16_ff_lo, c.bf16_ff_hi));
         }
         for (int64_t e = 0; e < ne; ++e) {
             w_dn[(size_t)e] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
@@ -1372,6 +1393,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      edt[1], {g.n_embd, c.n_ff_exp}, RAD_ACCESS_CONDITIONAL,
                                      sh_col, grp_expert_slot(l, (int)e, 1));
             if (!w_dn[(size_t)e]) return RAD_E_INVAL;
+            if (bf16_width_shard)
+                RAD_ARCH_TRY(rad_weight_shard_span(b, w_dn[(size_t)e], c.bf16_ff_lo, c.bf16_ff_hi));
         }
         /* Row orders as for the quantised GEMMs (see `a_order` below): gate_up gathers token rows,
          * down reads sorted rows. */

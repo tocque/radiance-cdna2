@@ -101,6 +101,11 @@
 
 namespace qwen4exp_fp8 {
 
+static constexpr RadOptionSpec kBf16ExpertTp2 = {
+    "bf16-expert-tp2", RAD_OPT_BOOL, "false", nullptr, 0,
+    "Experimentally split BF16 routed experts across rank pairs at TP4"
+};
+
 using namespace rad::arch;
 
 /* The delta net's out projection read into the on-die cache beside its decode recurrent update
@@ -720,6 +725,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mc.n_expert    = meta_int2(meta, "qwen4exp.expert_count",      "num_experts", 0);
         mc.top_k       = meta_int2(meta, "qwen4exp.expert_used_count", "num_experts_per_tok", 0);
         mc.n_ff_exp    = g.n_ff;
+        const bool expert_tp2 = rad_param_geti(meta->options, meta->n_options, kBf16ExpertTp2.key, 0) != 0;
+        if (expert_tp2 && g.world != 4) {
+            fprintf(stderr, "radiance: qwen4exp: bf16-expert-tp2 requires four ranks\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        const int expert_groups = expert_tp2 ? 2 : g.world;
+        const int expert_group = expert_tp2 ? g.rank / 2 : g.rank;
         mc.n_ff_shared = meta_int2(meta, "qwen4exp.expert_shared_feed_forward_length",
                                    "shared_expert_intermediate_size", 0);
         /* The shared expert is split by whole fp8 scale blocks: evenly when possible, otherwise
@@ -789,8 +801,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * decides whether that split is used, and the expert is declared on this rank either way
          * (whole, or a slice under the parity split), so the block skips exactly the map the probe
          * made. */
-        mc.probed_expert = (g.world > 1 && mc.n_expert % g.world == 0)
-                               ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
+        mc.probed_expert = (expert_groups > 1 && mc.n_expert % expert_groups == 0)
+                               ? (int64_t)expert_group * (mc.n_expert / expert_groups) : 0;
         {
             MoeQ::Src ps{};
             if (m.gguf) {
@@ -802,6 +814,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                 "model.language_model.layers.0.mlp.experts", &ps));
             }
             RAD_ARCH_TRY(MoeQ::probe(b, nm, 0, ps, &mc));
+        }
+        if (expert_tp2 && (!mc.expert_bf16 || mc.calib || g.n_ff_all < 2 || g.n_ff_all % 2)) {
+            fprintf(stderr, "radiance: qwen4exp: bf16-expert-tp2 requires plain BF16 experts with even width and calibration off\n");
+            return RAD_E_UNSUPPORTED;
         }
         /* Plain experts mean a container converted without a quantising recipe, so every linear
          * is plain too: the blocks issue bf16 GEMMs over bf16 activations and nothing quantises
@@ -850,21 +866,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * the full Hessian of every expert it holds, which the packer sums (rad_arch.h,
          * calib_dir). */
         mc.n_expert_all = mc.n_expert;
-        /* bf16 experts are also split whole per rank: a slice of a bf16 expert is two row ranges
-         * and a column range, which the file tier cannot read as one run, and a bf16 model is
-         * served to calibrate and compare, not for decode speed. */
+        /* At the default BF16 layout, a rank loads each of its experts as a contiguous file run.
+         * Expert TP2 gives each adjacent rank pair half of the IDs and shards the gate/up rows
+         * and down columns within the pair. Each rank's weighted partial joins the same TP4 sum. */
         if (g.world > 1 && (mc.calib || mc.expert_bf16)) {
             int s;
             int64_t per = 0;
-            if ((s = divide_or_fail(mc.n_expert_all, g.world, "expert_count", &per)) < 0) return s;
+            if ((s = divide_or_fail(mc.n_expert_all, expert_groups, "expert_count", &per)) < 0) return s;
             mc.n_ff_exp    = g.n_ff_all;
             mc.n_expert    = per;
-            mc.expert_base = (int64_t)g.rank * per;
-            rad_note(b, "%s: rank %d owns experts [%lld, %lld) of %lld whole.",
-                     mc.calib ? "calibration (each expert's Hessian is over its whole width)"
-                              : "bf16 experts", g.rank,
-                     (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
-                     (long long)mc.n_expert_all);
+            mc.expert_base = (int64_t)expert_group * per;
+            if (expert_tp2) {
+                mc.n_ff_exp = g.n_ff_all / 2;
+                mc.bf16_ff_lo = (g.rank % 2) * mc.n_ff_exp;
+                mc.bf16_ff_hi = mc.bf16_ff_lo + mc.n_ff_exp;
+                rad_note(b, "bf16 expert EP2/TP2: rank %d computes experts [%lld, %lld), columns [%lld, %lld)",
+                         g.rank, (long long)mc.expert_base, (long long)(mc.expert_base + per),
+                         (long long)mc.bf16_ff_lo, (long long)mc.bf16_ff_hi);
+            } else {
+                rad_note(b, "%s: rank %d owns experts [%lld, %lld) of %lld whole.",
+                         mc.calib ? "calibration (each expert's Hessian is over its whole width)"
+                                  : "bf16 experts", g.rank,
+                         (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
+                         (long long)mc.n_expert_all);
+            }
         } else if (g.world > 1) {
             if (g.n_ff_all % RAD_SCALE_GROUP) {
                 fprintf(stderr, "radiance: qwen4exp: an expert is %lld columns, which is not a whole "
@@ -2597,6 +2622,10 @@ RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        "checkpoint or GGUF split",
                        { "qwen4exp", "",              0,                         0 },
                        { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+extern "C" int rad_plugin_option_count() { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &qwen4exp_fp8::kBf16ExpertTp2 : nullptr;
+}
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
     return qwen4exp_fp8::pass_key(c, batch, used_max_h);

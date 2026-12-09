@@ -2146,7 +2146,7 @@ TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     CHECK_EQ(qwen4exp_fp8::pass_key(&ctx, &batch, used), (uint64_t)0);
 }
 
-TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
+static RadModelMeta qwen4_moe_35b_a3b_meta() {
     static const char* q4m_keys[] = {
         "model_type", "hc_count", "hc_lowrank", "full_attention_interval",
         "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
@@ -2191,7 +2191,11 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
     meta.n_kv        = (int)(sizeof(q4m_keys) / sizeof(q4m_keys[0]));
     meta.kv_key      = q4m_keys;
     meta.kv_val      = q4m_vals;
+    return meta;
+}
 
+TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
+    const RadModelMeta meta = qwen4_moe_35b_a3b_meta();
     for (const int world : { 1, 2, 4 }) {
         RadBuildCtx build = build_ctx(0, world);
         build.max_tok = 64; build.max_seqs = 2; build.max_spec = 3; build.max_ctx = 65536;
@@ -2230,6 +2234,65 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
         used[0] = 3072;
         CHECK(qwen4exp_fp8::pass_key(&ctx, &batch, used) != key);
     }
+}
+
+TEST(qwen4_moe_35b_a3b_ep2_tp2_declares_paired_bf16_expert_shards) {
+    RadModelMeta meta = qwen4_moe_35b_a3b_meta();
+    const RadParam option = RAD_INT("bf16-expert-tp2", 1);
+    meta.options = &option;
+    meta.n_options = 1;
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuildCtx build = build_ctx(rank, 4);
+        build.max_tok = 64; build.max_seqs = 2; build.max_spec = 0; build.max_ctx = 2048;
+        RadBuilder graph;
+        graph.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
+        const int base = rank / 2 * 128;
+        const int64_t lo = rank % 2 * 256;
+
+        const RecOp* scatter = find_op(graph, "moe_scatter");
+        REQUIRE(scatter != nullptr);
+        CHECK_EQ(pint(scatter, "expert_base"), base);
+        CHECK_EQ(pint(scatter, "n_expert"), 128);
+
+        const RecOp* gu = find_op(graph, "moe_gemm", 0);
+        const RecOp* down = find_op(graph, "moe_gemm", 1);
+        REQUIRE(gu != nullptr && down != nullptr);
+        CHECK_EQ(pint(gu, "N"), 512);
+        CHECK_EQ(pint(gu, "K"), 2048);
+        CHECK_EQ(pint(down, "N"), 2048);
+        CHECK_EQ(pint(down, "K"), 256);
+        REQUIRE_EQ(gu->w.size(), (size_t)128);
+        REQUIRE_EQ(down->w.size(), (size_t)128);
+        for (int local = 0; local < 128; ++local) {
+            REQUIRE(gu->w[local] > 0 && gu->w[local] <= graph.weights.size());
+            REQUIRE(down->w[local] > 0 && down->w[local] <= graph.weights.size());
+            const RecWeight& gate = graph.weights[gu->w[local] - 1];
+            const RecWeight& dn = graph.weights[down->w[local] - 1];
+            const std::string id = std::to_string(base + local) + ".weight";
+            CHECK_EQ(gate.name, "blk.0.ffn_gate_up_exps." + id);
+            CHECK_EQ(dn.name, "blk.0.ffn_down_exps." + id);
+            CHECK_EQ(gate.d.shard, (int)RAD_SHARD_ROW);
+            CHECK_EQ(gate.d.shape[0], (int64_t)512);
+            CHECK_EQ(gate.d.shape[1], (int64_t)2048);
+            CHECK_EQ(gate.d.n_row_parts, 2);
+            CHECK_EQ(gate.d.row_parts[0], (int64_t)256);
+            CHECK_EQ(gate.d.row_parts[1], (int64_t)256);
+            CHECK_EQ(dn.d.shard, (int)RAD_SHARD_COL);
+            CHECK_EQ(dn.d.shape[0], (int64_t)2048);
+            CHECK_EQ(dn.d.shape[1], (int64_t)256);
+            for (const RecWeight* w : { &gate, &dn }) {
+                CHECK_EQ(w->d.group.expert, local);
+                CHECK(w->span_set);
+                CHECK_EQ(w->span_lo, lo);
+                CHECK_EQ(w->span_hi, lo + 256);
+            }
+        }
+    }
+
+    RadBuildCtx build = build_ctx(0, 2);
+    RadBuilder graph;
+    CHECK_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_E_UNSUPPORTED);
 }
 
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {

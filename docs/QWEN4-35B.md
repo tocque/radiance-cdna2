@@ -65,6 +65,21 @@ explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 | `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
 | `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for Qwen4 TP2/TP4, up to four token rows. Keeps the two BF16 projection roundings and requires `moe` |
 
+At TP4, add the following model option to try splitting BF16 routed experts across pairs of GCDs.
+Place ranks 0 and 1 on one MI250 module and ranks 2 and 3 on the other.
+
+```yaml
+    plugin-options:
+      qwen4exp_fp8:
+        bf16-expert-tp2: true
+```
+
+Each pair owns 128 experts and each GCD handles 256 of an expert's 512 intermediate columns.
+The trunk and shared expert keep their TP4 layout. The existing TP4 reduction combines the
+weighted expert partials. Splitting the down projection changes its BF16 rounding and can change
+generated tokens. The loader packs the routed weight shards in memory because each shard spans
+multiple ranges of the container.
+
 ## RDNA4 conversion and calibration
 
 From a Radiance build with libr4d and libquant, export the BF16 reference with the native MTP block:
