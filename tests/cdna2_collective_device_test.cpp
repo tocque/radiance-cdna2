@@ -1,6 +1,7 @@
 /* Exact CDNA2 collectives on two or four visible gfx90a GCDs. */
 #include "device_test_util.h"
 #include "rad_plugin.h"
+#include "../libcdna2/cdna2_variants.h"
 
 #include <algorithm>
 #include <array>
@@ -153,15 +154,42 @@ struct HcKernels {
     const RadKernelInfo& gather_reduce_write;
 };
 
+enum class HcInput { Partial, GatherBf16, GatherF32 };
+
+struct HcCase {
+    int rows;
+    HcInput input;
+    bool pitched_y;
+    bool shared = false;
+    int offset = 0;
+    bool mixed_top_k = false;
+};
+
 void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>& ranks) {
     constexpr int n = 2048, hc = 4, top_k = 8, max_rows = 33;
     constexpr int max_slots = max_rows * top_k;
-    constexpr std::array<int, 6> rows{1, 33, 4, 33, 16, 33};
+    constexpr std::array cases{
+        HcCase{1, HcInput::GatherBf16, true, true},
+        HcCase{33, HcInput::GatherBf16, false, true},
+        HcCase{4, HcInput::GatherF32, true},
+        HcCase{33, HcInput::GatherBf16, true, true},
+        HcCase{16, HcInput::Partial, true},
+        HcCase{33, HcInput::Partial, false},
+        HcCase{1, HcInput::Partial, false},
+        HcCase{1, HcInput::GatherF32, true, false, 1},
+        HcCase{1, HcInput::GatherBf16, false, true, 0, true},
+    };
     constexpr int xld = n + 3, hld = hc * n + 5, ild = hc + 1, eld = n + 7;
-    const auto x_pitch = [](size_t step) { return step == 1 || step == 5 ? n : xld; };
+    const auto x_pitch = [&](size_t step) { return cases[step].pitched_y ? xld : n; };
+    const bool allow_mixed_top_k = world == 2 || !cdna2_variant_enabled(Cdna2Variant::TwoShot);
+    const auto gather_top_k = [&](const HcCase& test) {
+        // The extra slot sends one rank through standalone gather and ordinary all-reduce.
+        return top_k + (test.mixed_top_k && allow_mixed_top_k && rank == world - 1);
+    };
     constexpr size_t xstep = max_rows * xld, ystep = max_rows * n;
     constexpr size_t hstep = max_rows * hld, istep = max_rows * ild;
     constexpr size_t estep = max_slots * eld;
+    constexpr uint16_t padding = 0x449a;
     hipcheck(hipSetDevice(device), "set HC device");
     hipStream_t queue = nullptr;
     hipcheck(hipStreamCreateWithFlags(&queue, hipStreamNonBlocking), "create HC stream");
@@ -171,8 +199,8 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     const RadParam hc_p[] = {RAD_INT("M", max_rows), RAD_INT("n", n), RAD_INT("hc", hc),
                              RAD_INT("world_size", world), RAD_STR("dtype", "bf16"), RAD_INT("wire", 0),
                              RAD_INT("tp_group", 2)};
-    const RadParam gather_p[] = {RAD_INT("M", max_rows), RAD_INT("n", n), RAD_INT("hc", hc),
-                                 RAD_INT("top_k", top_k), RAD_INT("world_size", world),
+    const RadParam gather_p[] = {RAD_INT("top_k", top_k), RAD_INT("M", max_rows), RAD_INT("n", n),
+                                 RAD_INT("hc", hc), RAD_INT("world_size", world),
                                  RAD_STR("dtype", "bf16"), RAD_INT("wire", 0), RAD_INT("tp_group", 2),
                                  RAD_STR("act", "sigmoid")};
     RadArgs ar{}, a{}, ag{};
@@ -190,15 +218,17 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     CHECK(k.reduce_write.init(a.p, a.n_p, rank, world, &a.instance) == RAD_OK);
     CHECK(k.gather_reduce_write.init(ag.p, ag.n_p, rank, world, &ag.instance) == RAD_OK);
 
-    std::vector<uint16_t> x(rows.size() * xstep), y(rows.size() * ystep), h(rows.size() * hstep);
-    std::vector<uint16_t> inj(rows.size() * istep), experts(rows.size() * estep), shared(x.size());
-    std::vector<uint16_t> bweights(rows.size() * max_slots), gates(rows.size() * max_rows);
+    std::vector<uint16_t> x(cases.size() * xstep, padding), y(cases.size() * ystep);
+    std::vector<uint16_t> h(cases.size() * hstep), inj(cases.size() * istep);
+    std::vector<uint16_t> experts(cases.size() * estep), shared(x.size());
+    std::vector<uint16_t> bweights(cases.size() * max_slots), gates(cases.size() * max_rows);
     std::vector<float> fweights(bweights.size());
     std::vector<int32_t> order(bweights.size());
-    for (size_t step = 0; step < rows.size(); ++step) {
-        const int slots = rows[step] * top_k;
+    for (size_t step = 0; step < cases.size(); ++step) {
+        const int slots = cases[step].rows * gather_top_k(cases[step]);
+        const bool empty = cases[step].offset && rank == world - 1;
         for (int i = 0; i < slots; ++i) {
-            order[step * max_slots + i] = i % 7 == 0 ? -1 : slots - 1 - i;
+            order[step * max_slots + i] = empty || i % 7 == 0 ? -1 : slots - 1 - i;
             fweights[step * max_slots + i] = float(i % 29 - 14) / 29.f;
             bweights[step * max_slots + i] = rad_f32_to_bf16(fweights[step * max_slots + i]);
         }
@@ -215,29 +245,46 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     hipGraphExec_t exec = nullptr;
     ranks.arrive_and_wait();
     hipcheck(hipStreamBeginCapture(queue, hipStreamCaptureModeThreadLocal), "begin HC capture");
-    for (size_t step = 0; step < rows.size(); ++step) {
-        const int M = rows[step];
-        const RadTensor xr = tens(dx.p + step * xstep, RAD_BF16, {M, n}, {x_pitch(step), 1});
+    for (size_t step = 0; step < cases.size(); ++step) {
+        const HcCase& test = cases[step];
+        const int M = test.rows;
+        const int off = test.offset;
+        const RadTensor xr = tens(dx.p + step * xstep + off, RAD_BF16, {M, n}, {x_pitch(step), 1});
         const RadTensor yr = tens(dy.p + step * ystep, RAD_BF16, {M, n});
         const RadTensor gain = tens(di.p + step * istep, RAD_BF16, {M, hc}, {ild, 1});
-        const RadTensor hx = tens(dh.p + step * hstep, RAD_BF16, {M, hc * n}, {hld, 1});
-        const RadTensor hy = tens(ref_h.p + step * hstep, RAD_BF16, {M, hc * n}, {hld, 1});
+        const RadTensor hx = tens(dh.p + step * hstep + off, RAD_BF16, {M, hc * n}, {hld, 1});
+        const RadTensor hy = tens(ref_h.p + step * hstep + off, RAD_BF16, {M, hc * n}, {hld, 1});
         const RadTensor xh[] = {xr, gain, hx};
         const RadTensor yh[] = {yr, gain, hy};
-        const bool use_gather = step < 4;
-        std::array<RadTensor, 8> gt{};
-        if (use_gather) {
-            gt[0] = tens(de.p + step * estep, RAD_BF16, {M * top_k, n}, {eld, 1});
-            gt[1] = step == 2 ? tens(dfw.p + step * max_slots, RAD_F32, {M, top_k})
-                              : tens(dbw.p + step * max_slots, RAD_BF16, {M, top_k});
-            gt[2] = tens(dout.p + step * max_slots, RAD_I32, {M * top_k});
-            if (step != 2) {
+        if (test.input == HcInput::Partial) {
+            a.t = xh;
+            a.n_t = std::size(xh);
+            CHECK(k.reduce_write.launch(&a, queue) == RAD_OK);
+        } else {
+            const int case_top_k = gather_top_k(test);
+            const int slots = M * case_top_k;
+            std::array<RadTensor, 8> gt{};
+            gt[0] = tens(de.p + step * estep + off, RAD_BF16, {slots, n}, {eld, 1});
+            gt[1] = test.input == HcInput::GatherF32 ? tens(dfw.p + step * max_slots, RAD_F32, {M, case_top_k})
+                                                    : tens(dbw.p + step * max_slots, RAD_BF16, {M, case_top_k});
+            gt[2] = tens(dout.p + step * max_slots, RAD_I32, {slots});
+            if (test.shared) {
                 gt[3] = tens(ds.p + step * xstep, RAD_BF16, {M, n}, {xld, 1});
                 gt[4] = tens(dg.p + step * max_rows, RAD_BF16, {M, 1});
             }
+            gt[5] = xr;
+            gt[6] = gain;
+            gt[7] = hx;
+            auto params = std::to_array(gather_p);
+            params.front() = RAD_INT("top_k", case_top_k);
+            RadArgs fused = ag;
+            fused.p = params.data();
+            fused.t = gt.data();
+            fused.n_t = gt.size();
+            CHECK(k.gather_reduce_write.launch(&fused, queue) == RAD_OK);
+
             gt[5] = yr;
-            RadArgs base = ag;
-            base.t = gt.data();
+            RadArgs base = fused;
             base.n_t = 6;
             base.scratch = scratch.p + max_slots;
             CHECK(k.gather.launch(&base, queue) == RAD_OK);
@@ -249,19 +296,6 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
         w.t = yh;
         w.n_t = std::size(yh);
         CHECK(k.write.launch(&w, queue) == RAD_OK);
-
-        if (use_gather) {
-            gt[5] = xr;
-            gt[6] = gain;
-            gt[7] = hx;
-            ag.t = gt.data();
-            ag.n_t = gt.size();
-            CHECK(k.gather_reduce_write.launch(&ag, queue) == RAD_OK);
-        } else {
-            a.t = xh;
-            a.n_t = std::size(xh);
-            CHECK(k.reduce_write.launch(&a, queue) == RAD_OK);
-        }
     }
     hipcheck(hipStreamEndCapture(queue, &graph), "end HC capture");
     ranks.arrive_and_wait();
@@ -274,11 +308,11 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
             experts[i] = rad_f32_to_bf16(float((i + rank + pass) % 41) / 41.f - 0.5f);
         for (size_t i = 0; i < shared.size(); ++i) shared[i] = rad_f32_to_bf16(float((i + rank) % 7) / 7.f);
         for (size_t i = 0; i < gates.size(); ++i) gates[i] = rad_f32_to_bf16(float((i + pass) % 7) - 3.f);
-        for (size_t step = 0; step < rows.size(); ++step)
-            for (int row = 0; row < rows[step]; ++row)
+        for (size_t step = 0; step < cases.size(); ++step)
+            for (int row = 0; row < cases[step].rows; ++row)
                 for (int col = 0; col < n; ++col) {
                     const auto v = bf16_input(rank, pass, step, row * n + col);
-                    x[step * xstep + row * x_pitch(step) + col] = v;
+                    x[step * xstep + cases[step].offset + row * x_pitch(step) + col] = v;
                     y[step * ystep + row * n + col] = v;
                 }
         const auto copy = [&](const Device<uint16_t>& dst, const std::vector<uint16_t>& src) {
@@ -295,17 +329,18 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
         copy(dg, gates);
         hipcheck(hipStreamSynchronize(queue), "finish HC inputs");
         ranks.arrive_and_wait();
-        // Make each rank arrive late in turn so the other ranks wait on its ticket.
+        // The first graph node is fused B1 HC. Rotate the late rank across replays.
         if (rank == pass % world) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         hipcheck(hipGraphLaunch(exec, queue), "replay fused HC");
         hipcheck(hipStreamSynchronize(queue), "finish fused HC replay");
         CHECK(dh.get() == ref_h.get());  /* Includes residual padding. */
         const auto xf = dx.get();
         const auto yf = dy.get();
-        for (size_t step = 0; step < rows.size(); ++step)
-            for (int row = 0; row < rows[step]; ++row)
-                for (int col = 0; col < n; ++col)
-                    CHECK(xf[step * xstep + row * x_pitch(step) + col] == yf[step * ystep + row * n + col]);
+        for (size_t step = 0; step < cases.size(); ++step)
+            for (int row = 0; row < cases[step].rows; ++row)
+                std::copy_n(yf.begin() + step * ystep + row * n, n,
+                            x.begin() + step * xstep + cases[step].offset + row * x_pitch(step));
+        CHECK(xf == x);  /* Includes row padding and the offset prefix. */
     }
     hipcheck(hipGraphExecDestroy(exec), "destroy HC graph executable");
     hipcheck(hipGraphDestroy(graph), "destroy HC graph");

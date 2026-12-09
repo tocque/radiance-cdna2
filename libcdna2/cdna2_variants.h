@@ -18,6 +18,8 @@ enum class Cdna2Variant : unsigned {
     HcNormSplit = 1u << 10,
     HcPeerWait  = 1u << 11,
     MoeSilu     = 1u << 12,
+    HcScalarLocalFlag = 1u << 16,
+    GdnFusedB1        = 1u << 17,
 };
 
 inline bool cdna2_variant_enabled(Cdna2Variant variant)
@@ -29,7 +31,9 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
                                   static_cast<unsigned>(Cdna2Variant::HcDown) |
                                   static_cast<unsigned>(Cdna2Variant::HcUp) |
                                   static_cast<unsigned>(Cdna2Variant::Router) |
-                                  static_cast<unsigned>(Cdna2Variant::HcPeerWait);
+                                  static_cast<unsigned>(Cdna2Variant::HcPeerWait) |
+                                  static_cast<unsigned>(Cdna2Variant::HcScalarLocalFlag) |
+                                  static_cast<unsigned>(Cdna2Variant::GdnFusedB1);
     static const unsigned enabled = [] {
         const auto* env = std::getenv("RADIANCE_CDNA2_VARIANTS");
         if (!env || !*env) return defaults;
@@ -50,6 +54,8 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
             { "hc-norm-split", Cdna2Variant::HcNormSplit },
             { "hc-peer-wait", Cdna2Variant::HcPeerWait },
             { "moe-silu", Cdna2Variant::MoeSilu },
+            { "hc-scalar-local-flags", Cdna2Variant::HcScalarLocalFlag },
+            { "gdn-fused-b1", Cdna2Variant::GdnFusedB1 },
         };
         unsigned selected = 0;
         while (!list.empty()) {

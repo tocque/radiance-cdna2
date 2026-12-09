@@ -35,6 +35,8 @@ constexpr int kLocalGatherSlots = 256;
 constexpr int kDecodeWriteRows = 16;
 constexpr int kDecodeGatherSlots = 32;
 constexpr int kDecodeGatherTopK = 8;
+constexpr int kLocalHcCols = 2048;
+constexpr int kLocalHcStreams = 4;
 constexpr size_t kMinTwoShotBytes = 4 * 1024;
 constexpr size_t kMaxTwoShotBytes = 512 * 1024;
 constexpr size_t kMaxDoubleBufferedBytes = 2 * 1024 * 1024;
@@ -140,6 +142,14 @@ struct Peers {
     Peer rank[kMaxRanks];
 };
 
+struct HcLocalMailbox {
+    unsigned received[kMaxRanks][kBlocks];
+};
+
+struct HcLocalPeers {
+    HcLocalMailbox* rank[kMaxRanks];
+};
+
 __device__ void await(unsigned* flag, unsigned ticket)
 {
     for (unsigned retry = 0;
@@ -203,6 +213,45 @@ __device__ void exchange_ticket(const Peers& peers, int rank, unsigned ticket, b
             Mailbox* remote = peers.rank[r].mailbox;
             await((second ? remote->done : remote->ready) + blockIdx.x, ticket);
         }
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+}
+
+__device__ void await_hc_local(unsigned* received, unsigned* ready, unsigned ticket)
+{
+    for (unsigned retry = 0;; ++retry) {
+        const unsigned observed = __hip_atomic_load(received, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        // A peer can get at most one ticket ahead while this CTA waits.
+        if (observed != 0 && observed - ticket <= 1u) return;
+        // An ordinary peer publishes only its common ready word.
+        if ((retry & 31u) == 31u &&
+            (int32_t)(__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - ticket) >= 0)
+            return;
+        if (retry == 100000000U) __builtin_trap();
+        __builtin_amdgcn_s_sleep(1);
+    }
+}
+
+template <int World>
+__device__ void hc_scalar_exchange_ticket(const Peers& peers, const HcLocalPeers& local_peers,
+                                          int rank, unsigned ticket)
+{
+    __threadfence_system();
+    __syncthreads();
+    const int lane = threadIdx.x;
+    if (lane == 0) {
+        // Keep the shared staging sequence visible to ordinary collectives.
+        unsigned* ready = peers.rank[rank].mailbox->ready + blockIdx.x;
+        __hip_atomic_store(ready, ticket, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (lane < World - 1) {
+        // Each lane publishes to one peer and polls that peer's notification in local VRAM.
+        const int peer = lane + (lane >= rank);
+        unsigned* published = local_peers.rank[peer]->received[rank] + blockIdx.x;
+        __hip_atomic_store(published, ticket, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        await_hc_local(local_peers.rank[rank]->received[peer] + blockIdx.x,
+                       peers.rank[peer].mailbox->ready + blockIdx.x, ticket);
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
@@ -322,11 +371,12 @@ __global__ void build_inverse(const int32_t* sorted, int32_t* inverse, int slots
     if (id >= 0 && id < slots) inverse[id] = i;
 }
 
-template <int BufferedRanks, bool Gather, bool FloatWeights, bool ParallelWait = false>
-__global__ void hc_collective(Peers peers, int rank, int world, HcTile h, GatherInputs g,
-                              size_t slot_stride)
+template <int BufferedRanks, bool Gather, bool FloatWeights, bool ParallelWait, bool LocalFlags = false>
+__device__ __forceinline__ void hc_collective_body(const Peers& peers, int rank, int world,
+                                                  const HcTile& h, const GatherInputs& g,
+                                                  size_t slot_stride, unsigned& shared_ticket,
+                                                  const HcLocalPeers* local_peers = nullptr)
 {
-    __shared__ unsigned shared_ticket;
     unsigned ticket = 0;
     size_t stage_off = 0;
     if constexpr (BufferedRanks) {
@@ -373,8 +423,12 @@ __global__ void hc_collective(Peers peers, int rank, int world, HcTile h, Gather
             stage[i] = h.y[row * h.y_ld + col];
         }
     }
-    if constexpr (BufferedRanks) exchange_ticket<BufferedRanks, ParallelWait>(peers, rank, ticket);
-    else exchange(peers, rank, world, false);
+    if constexpr (LocalFlags)
+        hc_scalar_exchange_ticket<BufferedRanks>(peers, *local_peers, rank, ticket);
+    else if constexpr (BufferedRanks)
+        exchange_ticket<BufferedRanks, ParallelWait>(peers, rank, ticket);
+    else
+        exchange(peers, rank, world, false);
 
     for (int64_t i = first; i < count; i += stride) {
         const int row = i / h.cols;
@@ -389,6 +443,24 @@ __global__ void hc_collective(Peers peers, int rank, int world, HcTile h, Gather
         }
     }
     if constexpr (!BufferedRanks) exchange(peers, rank, world, true);
+}
+
+template <int BufferedRanks, bool Gather, bool FloatWeights, bool ParallelWait = false>
+__global__ void hc_collective(Peers peers, int rank, int world, HcTile h, GatherInputs g,
+                              size_t slot_stride)
+{
+    __shared__ unsigned shared_ticket;
+    hc_collective_body<BufferedRanks, Gather, FloatWeights, ParallelWait>(
+        peers, rank, world, h, g, slot_stride, shared_ticket);
+}
+
+template <int World, bool Gather, bool FloatWeights>
+__global__ void hc_collective_scalar_local_flags(Peers peers, HcLocalPeers local_peers, int rank,
+                                                HcTile h, GatherInputs g, size_t slot_stride)
+{
+    __shared__ unsigned shared_ticket;
+    hc_collective_body<World, Gather, FloatWeights, true, true>(
+        peers, rank, World, h, g, slot_stride, shared_ticket, &local_peers);
 }
 
 struct Group {
@@ -407,6 +479,8 @@ struct Group {
                 (void)hipFree(p);
                 if (two_shot_peers.rank[r].mailbox)
                     (void)hipFree(two_shot_peers.rank[r].mailbox);
+                if (local_hc_peers.rank[r])
+                    (void)hipFree(local_hc_peers.rank[r]);
             }
         }
         if (current >= 0) (void)hipSetDevice(current);
@@ -423,6 +497,8 @@ struct Group {
             double_buffered = mi250_double_buffered(devices, world);
             two_shot_available = double_buffered && world == kMaxRanks && element_bytes == 2 &&
                                  bytes >= kMinTwoShotBytes && cdna2_variant_enabled(Cdna2Variant::TwoShot);
+            scalar_local_flags_available = double_buffered && element_bytes == 2 &&
+                bytes >= kLocalHcCols * sizeof(uint16_t) && cdna2_variant_enabled(Cdna2Variant::HcScalarLocalFlag);
         }
         cv.notify_all();
         if (wait_for(lock, joined) != RAD_OK) return status;
@@ -453,6 +529,24 @@ struct Group {
             return status;
         }
         peers.rank[rank] = { static_cast<Mailbox*>(base), static_cast<Mailbox*>(base) + 1 };
+
+        if (scalar_local_flags_available) {
+            void* extra = nullptr;
+            if (hipExtMallocWithFlags(&extra, sizeof(HcLocalMailbox), hipDeviceMallocUncached) == hipSuccess) {
+                if (hipMemset(extra, 0, sizeof(HcLocalMailbox)) != hipSuccess ||
+                    hipStreamSynchronize(nullptr) != hipSuccess) {
+                    (void)hipFree(extra);
+                    extra = nullptr;
+                }
+            }
+            if (extra) {
+                local_hc_peers.rank[rank] = static_cast<HcLocalMailbox*>(extra);
+            } else {
+                // Every rank sees this fallback before any launch, including captured replays.
+                scalar_local_flags_available = false;
+                (void)hipGetLastError();
+            }
+        }
 
         if (two_shot_available) {
             const size_t total_two_shot = sizeof(Mailbox) +
@@ -505,9 +599,11 @@ struct Group {
     const size_t bytes;
     Peers peers{};
     Peers two_shot_peers{};
+    HcLocalPeers local_hc_peers{};
     const size_t element_bytes;
     bool double_buffered = false;
     bool two_shot_available = false;
+    bool scalar_local_flags_available = false;
 
 private:
     int wait_for(std::unique_lock<std::mutex>& lock, const int& count)
@@ -654,14 +750,25 @@ int launch_hc(const RadArgs* a, RadStream stream, const HcTile& h, const GatherI
     if (a->rank < 0 || a->rank >= group.world || a->world_size != group.world)
         return CDNA_NO(RAD_E_INVAL);
     const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
+    const bool local_flags = group.scalar_local_flags_available && h.rows == 1 &&
+                             h.cols == kLocalHcCols && h.hc == kLocalHcStreams &&
+                             (!Gather || g.top_k <= kDecodeGatherTopK);
     if (group.double_buffered && group.world == 4) {
-        if (cdna2_variant_enabled(Cdna2Variant::HcPeerWait))
+        if (local_flags)
+            CDNA_KLAUNCH(CDNA_KNAME(hc_collective_scalar_local_flags<4, Gather, FloatWeights>),
+                         grid, dim3(kThreads), (hipStream_t)stream, group.peers, group.local_hc_peers,
+                         a->rank, h, g, group.bytes / 2);
+        else if (cdna2_variant_enabled(Cdna2Variant::HcPeerWait))
             CDNA_KLAUNCH(CDNA_KNAME(hc_collective<4, Gather, FloatWeights, true>), grid, dim3(kThreads),
                          (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
         else
             CDNA_KLAUNCH(CDNA_KNAME(hc_collective<4, Gather, FloatWeights>), grid, dim3(kThreads),
                          (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
-    } else if (group.double_buffered)
+    } else if (local_flags)
+        CDNA_KLAUNCH(CDNA_KNAME(hc_collective_scalar_local_flags<2, Gather, FloatWeights>),
+                     grid, dim3(kThreads), (hipStream_t)stream, group.peers, group.local_hc_peers,
+                     a->rank, h, g, group.bytes / 2);
+    else if (group.double_buffered)
         CDNA_KLAUNCH(CDNA_KNAME(hc_collective<2, Gather, FloatWeights>), grid, dim3(kThreads),
                      (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
     else

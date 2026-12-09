@@ -535,11 +535,22 @@ long long gdn_pitch(const RadTensor* t, long long width, long long* rows)
 
 }  // namespace
 
+#if defined(RAD_CDNA2)
+#include "cdna_gdn_b1.h"
+#endif
+
 /* Operands, in libref's order. */
 enum { GRU_Q = 0, GRU_K, GRU_V, GRU_A, GRU_B, GRU_ALOG, GRU_DTB, GRU_STATE, GRU_SIDX, GRU_NACC,
        GRU_CU, GRU_Z, GRU_NW, GRU_O, GRU_OQ, GRU_OS };
 
-extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
+namespace {
+
+struct GdnRuLaunch {
+    GdnRuArgs p;
+    int sequences, anc, sdt;
+};
+
+int gdn_recurrent_params(const RadArgs* a, GdnRuLaunch& launch)
 {
     if (!a || a->n_t < 14) return CDNA_NO(RAD_E_INVAL);
     const RadTensor* q     = cdna_opt(a, GRU_Q);
@@ -683,7 +694,7 @@ extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
     if (st_head % vec || st_slot % vec || !cdna_aligned(state->data, sdt ? 8 : 16)) return CDNA_NO(RAD_E_STRIDE);
     if (st_head < V * K) return CDNA_NO(RAD_E_STRIDE);
 
-    GdnRuArgs p{};
+    GdnRuArgs& p = launch.p;
     p.q = (const uint16_t*)q->data; p.k = (const uint16_t*)k->data; p.v = (const uint16_t*)v->data;
     p.q_ld = (long)q_ld; p.k_ld = (long)k_ld; p.v_ld = (long)v_ld;
     p.a = ta->data; p.b = tb->data; p.a_ld = (long)a_ld; p.b_ld = (long)b_ld;
@@ -705,15 +716,85 @@ extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
     p.spthr = (float)cdna_getf_or(a, "softplus_thr", 20.0);
     p.act = nact;
 
-    const dim3 grid((unsigned)N, (unsigned)Hv), block(kTHR);
+    launch.sequences = (int)N;
+    launch.anc = anc;
+    launch.sdt = sdt;
+    return RAD_OK;
+}
+
+}  // namespace
+
+extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
+{
+    GdnRuLaunch launch{};
+    const int rc = gdn_recurrent_params(a, launch);
+    if (rc != RAD_OK) return rc;
+
+    const GdnRuArgs& p = launch.p;
+    const dim3 grid((unsigned)launch.sequences, (unsigned)p.H), block(kTHR);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 #define GRU_LAUNCH(SD, AN, AB) \
     CDNA_KLAUNCH(CDNA_KNAME((gdn_recurrent_kernel<SD, AN, AB>)), grid, block, s, p)
 #define GRU_LAUNCH_AB(SD, AN) \
     do { if (p.ab_f32) GRU_LAUNCH(SD, AN, 1); else GRU_LAUNCH(SD, AN, 0); } while (0)
-    if (sdt) { if (anc) GRU_LAUNCH_AB(1, 1); else GRU_LAUNCH_AB(1, 0); }
-    else     { if (anc) GRU_LAUNCH_AB(0, 1); else GRU_LAUNCH_AB(0, 0); }
+    if (launch.sdt) { if (launch.anc) GRU_LAUNCH_AB(1, 1); else GRU_LAUNCH_AB(1, 0); }
+    else            { if (launch.anc) GRU_LAUNCH_AB(0, 1); else GRU_LAUNCH_AB(0, 0); }
 #undef GRU_LAUNCH_AB
 #undef GRU_LAUNCH
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
+
+#if defined(RAD_CDNA2)
+int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStream stream)
+{
+    const int world = ra->world_size;
+    if (world != 2 && world != 4) return RAD_E_UNSUPPORTED;
+    const int heads = kGdnB1ModelHeads / world;
+    const int groups = heads / kGdnB1Group;
+    const int conv_dim = 2 * groups * kGK + heads * kGV;
+
+    const RadTensor* x = cdna_opt(ca, 0);
+    const RadTensor* w = cdna_opt(ca, 1);
+    const RadTensor* cs = cdna_opt(ca, 3);
+    const RadTensor* idx = cdna_opt(ca, 4);
+    if (!x || x->dtype != RAD_BF16 || x->rank != 2 || x->shape[0] != 1 ||
+        x->shape[1] != conv_dim || x->stride[1] != 1 ||
+        x->stride[0] < conv_dim || x->stride[0] % 2 || !cdna_aligned(x->data, 4) ||
+        !w || w->dtype != RAD_BF16 || !cdna_contig(w) ||
+        cdna_numel(w) < 4 * conv_dim || !cdna_aligned(w->data, 16) ||
+        cdna_opt(ca, 2) || cdna_geti_or(ca, "conv_width", 0) != 4)
+        return RAD_E_UNSUPPORTED;
+    // The direct-decode cache has three history entries. Speculative windows use the pair.
+    if (!cs || cs->dtype != RAD_BF16 || cs->rank != 3 ||
+        cs->shape[0] < 1 || cs->shape[0] > INT32_MAX ||
+        cs->shape[1] != conv_dim || cs->shape[2] != 3 ||
+        cs->stride[0] < 3 * conv_dim || cs->stride[1] != 3 || cs->stride[2] != 1 ||
+        (idx && (idx->dtype != RAD_I32 || idx->rank < 1 || idx->shape[0] < 1)))
+        return RAD_E_UNSUPPORTED;
+
+    GdnRuLaunch launch{};
+    if (gdn_recurrent_params(ra, launch) != RAD_OK)
+        return RAD_E_UNSUPPORTED;
+    const GdnRuArgs& p = launch.p;
+    if (launch.sequences != 1 || launch.anc || launch.sdt || p.H != heads ||
+        p.grp != kGdnB1Group || p.nacc || p.ab_f32 || !p.z || !p.nw_f32 || p.oq)
+        return RAD_E_UNSUPPORTED;
+    const RadTensor* state = cdna_opt(ra, GRU_STATE);
+    if (state->rank != 4 || state->shape[0] < 1 || state->shape[0] > INT32_MAX ||
+        p.st_slot / p.H < p.st_head)
+        return RAD_E_UNSUPPORTED;
+
+    const GdnB1Conv conv {
+        (const uint16_t*)x->data, (const uint16_t*)w->data, (uint16_t*)cs->data,
+        idx ? (const int*)idx->data : nullptr,
+        (long)cs->stride[0], (unsigned)cs->shape[0], (unsigned)state->shape[0],
+    };
+    hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    const dim3 grid((unsigned)groups), block(kTHR);
+    if (world == 4)
+        CDNA_KLAUNCH(gdn_conv_recurrent_b1_kernel<kGdnB1ModelHeads / 4>, grid, block, s, p, conv);
+    else
+        CDNA_KLAUNCH(gdn_conv_recurrent_b1_kernel<kGdnB1ModelHeads / 2>, grid, block, s, p, conv);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+#endif
