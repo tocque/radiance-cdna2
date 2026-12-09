@@ -494,6 +494,9 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_dn = 0, op_gather = 0;
+    /* Optional plain BF16 gate/up with its SwiGLU epilogue, for short steps. */
+    rad_op op_gu_silu = 0;
+    int64_t gu_silu_rows = 0;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActQ::q8_fed with q8_rot); int8
@@ -1398,6 +1401,38 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, w.eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                     true, false, c.swiglu_limit, c.swiglu_step != 0,
                                     c.swiglu_alpha));
+        /* The native short-row op rounds gate/up to BF16 before SwiGLU. Keep
+         * the separate projection available for other rows and for probes
+         * that inspect the unactivated gate/up tensor. */
+        const bool plain_silu = !gg && g.act_dtype == RAD_BF16 && gu == 2 && !c.situ &&
+                                c.swiglu_limit == 0.0 && c.swiglu_alpha == 0.0 &&
+                                !c.swiglu_step && !c.swiglu_quant && !src.experts_gate_up_bias;
+        if (plain_silu && g.n_embd == 2048 && c.n_ff_exp == 512 && c.top_k == 8 &&
+            (ne == 64 || ne == 128) && !c.calib && !c.calib_exp_hook.fn &&
+            rad_op_declared(b, "moe_gemm_silu") && !probe_buf_wants(nm.f("moe_egu")) &&
+            !probe_buf_wants(nm.f("moe_gate_up")) && !probe_buf_wants(nm.f("expert_gate_up"))) {
+            bool adapted = rad_lora_source_targeted(b, src.experts_gate_up) ||
+                           rad_lora_source_targeted(b, src.experts_gate) ||
+                           rad_lora_source_targeted(b, src.experts_up);
+            if (src.experts) {
+                for (int64_t e = 0; e < ne && !adapted; ++e) {
+                    const auto ge = (long long)gid(e);
+                    const char* gate = nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_gate);
+                    const char* up = nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up);
+                    adapted = rad_lora_source_targeted(b, gate) || rad_lora_source_targeted(b, up);
+                }
+            }
+            if (!adapted) {
+                gu_silu_rows = std::min<int64_t>(c.rows, 4);
+                op_gu_silu = rw(b, rad_decl_op_optional(b, "moe_gemm_silu",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, gu_silu_rows),
+                                               RAD_INT("N", gu * c.n_ff_exp), RAD_INT("K", g.n_embd),
+                                               RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                               RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16")),
+                                    w_gu.data(), (int)ne),
+                                {w.h.x, w.sorted, w.eoff}, {w.eff.x});
+            }
+        }
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
@@ -2231,10 +2266,11 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
+    const bool gu_silu = op_gu_silu && rows <= gu_silu_rows && !split_tok && !beside;
     if (act_bf16())
-        RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+        RAD_ISSUE_N(c_, gu_silu ? op_gu_silu : op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
-                    brows(w.egu, rows * k));
+                    brows(gu_silu ? w.eff.x : w.egu, rows * k));
     else if (ncls == 4) {
         /* `split` only where set, so every other step's operand list carries none. */
         const RadOperand o_[] = {
@@ -2265,7 +2301,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
-    gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+    if (!gu_silu) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,

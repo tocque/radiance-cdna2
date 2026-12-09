@@ -34,6 +34,27 @@ inline int64_t cdna_scale_groups(int64_t n, int64_t group)
 
 extern "C" {
 
+#ifdef RAD_CDNA2
+int cdna_shape_moe_gemm_silu(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t M = pi(p, n_p, "M", 0), N = pi(p, n_p, "N", 0), K = pi(p, n_p, "K", 0);
+    const int64_t ne = pi(p, n_p, "n_expert", 0), top_k = pi(p, n_p, "top_k", 0);
+    const char* order = cdna_pgets(p, n_p, "a_order");
+    if (M < 1 || M > 4 || N != 1024 || K != 2048 || top_k != 8 || (ne != 64 && ne != 128) ||
+        !order || std::strcmp(order, "token") != 0 || dt_act(p, n_p, "dtype") != RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    const int64_t slots = M * top_k;
+    const RadOpdDesc list[] = {
+        opd(RAD_BF16, M, K),
+        opd(RAD_BF16, ne, N, K),
+        opd_idx(slots, 0, slots, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(ne + 1, 0, slots + 1, -1, RAD_OPD_F_IDX_PREFIX),
+        opd(RAD_BF16, slots, N / 2),
+    };
+    RAD_SHAPE_PICK(list);
+}
+#endif
+
 int cdna_shape_attn_dense(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int64_t M   = pi(p, n_p, "M", 0);

@@ -19,6 +19,8 @@ int cdna_rad_all_reduce(const RadArgs*, RadStream);
 int cdna_rad_all_gather(const RadArgs*, RadStream);
 int cdna_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 #ifdef RAD_CDNA2
+int cdna_rad_moe_gemm_silu_bf16(const RadArgs*, RadStream);
+int cdna_shape_moe_gemm_silu(const RadParam*, int, int, RadOpdDesc*);
 int cdna2_hc_collective_init(const RadParam*, int, int, int, void**);
 int cdna2_rad_ar_hc_write(const RadArgs*, RadStream);
 int cdna2_rad_ar_gather_hc_write(const RadArgs*, RadStream);

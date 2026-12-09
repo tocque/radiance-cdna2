@@ -45,9 +45,9 @@ models:
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
 `RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. The MI250 defaults enable
-`gather-ar,moe,hc-norm-split,hc-down,hc-up,router`, including the underlying `hc-ar` fusion.
+`gather-ar,moe,hc-norm-split,hc-down,hc-up,router,hc-peer-wait`, including the underlying `hc-ar` fusion.
 Use `baseline` for the original CDNA2 paths, or a comma-separated list to select variants
-explicitly. `two-shot`, `gemm` and `chain` are opt-in.
+explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 
 | Variant | Eligible paths |
 |---|---|
@@ -62,6 +62,8 @@ explicitly. `two-shot`, `gemm` and `chain` are opt-in.
 | `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Pipelines scalar dot products for odd row counts and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
 | `hc-up` | Unchained Qwen4 BF16 HC up projection and mix with up to four rows. Uses one Wave64 per channel to compute its four gates in parallel in the original FP32 order |
 | `router` | One-wave stable local scatter for a single router row with at most 256 experts, 128 local experts, and top-k up to 8 |
+| `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
+| `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for Qwen4 TP2/TP4, up to four token rows. Keeps the two BF16 projection roundings and requires `moe` |
 
 ## RDNA4 conversion and calibration
 

@@ -178,7 +178,7 @@ __device__ unsigned next_ticket(const Peers& peers, int rank, unsigned& shared)
     return shared;
 }
 
-template <int World>
+template <int World, bool ParallelWait = false>
 __device__ void exchange_ticket(const Peers& peers, int rank, unsigned ticket, bool second = false)
 {
     __threadfence_system();
@@ -187,6 +187,17 @@ __device__ void exchange_ticket(const Peers& peers, int rank, unsigned ticket, b
         Mailbox* local = peers.rank[rank].mailbox;
         unsigned* flag = (second ? local->done : local->ready) + blockIdx.x;
         __hip_atomic_store(flag, ticket, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if constexpr (ParallelWait) {
+        // The first wave publishes the local ticket before polling remote tickets.
+        // Give each peer a lane so their acquire loads can be issued together.
+        const int lane = threadIdx.x;
+        if (lane < World - 1) {
+            const int r = lane + (lane >= rank);
+            Mailbox* remote = peers.rank[r].mailbox;
+            await((second ? remote->done : remote->ready) + blockIdx.x, ticket);
+        }
+    } else if (threadIdx.x == 0) {
         for (int r = 0; r < World; ++r) {
             if (r == rank) continue;
             Mailbox* remote = peers.rank[r].mailbox;
@@ -311,7 +322,7 @@ __global__ void build_inverse(const int32_t* sorted, int32_t* inverse, int slots
     if (id >= 0 && id < slots) inverse[id] = i;
 }
 
-template <int BufferedRanks, bool Gather, bool FloatWeights = false>
+template <int BufferedRanks, bool Gather, bool FloatWeights, bool ParallelWait = false>
 __global__ void hc_collective(Peers peers, int rank, int world, HcTile h, GatherInputs g,
                               size_t slot_stride)
 {
@@ -362,7 +373,7 @@ __global__ void hc_collective(Peers peers, int rank, int world, HcTile h, Gather
             stage[i] = h.y[row * h.y_ld + col];
         }
     }
-    if constexpr (BufferedRanks) exchange_ticket<BufferedRanks>(peers, rank, ticket);
+    if constexpr (BufferedRanks) exchange_ticket<BufferedRanks, ParallelWait>(peers, rank, ticket);
     else exchange(peers, rank, world, false);
 
     for (int64_t i = first; i < count; i += stride) {
@@ -643,10 +654,14 @@ int launch_hc(const RadArgs* a, RadStream stream, const HcTile& h, const GatherI
     if (a->rank < 0 || a->rank >= group.world || a->world_size != group.world)
         return CDNA_NO(RAD_E_INVAL);
     const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
-    if (group.double_buffered && group.world == 4)
-        CDNA_KLAUNCH(CDNA_KNAME(hc_collective<4, Gather, FloatWeights>), grid, dim3(kThreads),
-                     (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
-    else if (group.double_buffered)
+    if (group.double_buffered && group.world == 4) {
+        if (cdna2_variant_enabled(Cdna2Variant::HcPeerWait))
+            CDNA_KLAUNCH(CDNA_KNAME(hc_collective<4, Gather, FloatWeights, true>), grid, dim3(kThreads),
+                         (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
+        else
+            CDNA_KLAUNCH(CDNA_KNAME(hc_collective<4, Gather, FloatWeights>), grid, dim3(kThreads),
+                         (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
+    } else if (group.double_buffered)
         CDNA_KLAUNCH(CDNA_KNAME(hc_collective<2, Gather, FloatWeights>), grid, dim3(kThreads),
                      (hipStream_t)stream, group.peers, a->rank, group.world, h, g, group.bytes / 2);
     else

@@ -380,6 +380,11 @@ static const RadConstraint cMoeScatter[] = { C_GE("n_expert", 1), C_LE("n_expert
 static const RadConstraint cMoeGather[]  = { C_IN("dtype", "bf16") };
 #ifdef RAD_CDNA2
 static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_DIV("K", 8) };
+static const RadConstraint cMoeGemmSiluBf16[] = {
+    C_IN("dtype", "bf16"), C_IN("a_order", "token"), C_GE("M", 1), C_LE("M", 4),
+    C_EQ("N", 1024), C_EQ("K", 2048), C_EQ("top_k", 8),
+    C_GE("n_expert", 64), C_LE("n_expert", 128), C_DIV("n_expert", 64)
+};
 #endif
 static const RadConstraint cGemvSmallN[] = { C_IN("dtype", "bf16"), C_LE("N", 4), C_DIV("K", 8) };
 static const RadConstraint cRouterGemm[] = { C_IN("dtype", "bf16"), C_LE("n_expert", 512), C_LE("top_k", 32), C_DIV("K", 8) };
@@ -970,6 +975,13 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cArGatherHcWrite), NOTUNE,
       cdna2_hc_collective_init, cdna_collective_fini, cdna2_rad_ar_gather_hc_write,
       cdna2_ar_gather_hc_write_scratch, nullptr, nullptr, cdna_shape_ar_gather_hc_write },
+    { "moe_gemm_silu_bf16", "moe_gemm_silu", "moe",
+      "The routed BF16 gate/up projection and SwiGLU within a single Wave64 per output",
+      "M=1..4, N=1024, K=2048, 64 or 128 local experts, top-k=8, token input",
+      "BF16 activation and weights, FP32 GEMV, BF16 gate and up rounding, BF16 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeGemmSiluBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_gemm_silu_bf16, nullptr, nullptr, nullptr,
+      cdna_shape_moe_gemm_silu },
 #endif
 };
 
@@ -977,20 +989,38 @@ static const RadKernelInfo kKernels[] = {
 
 /* ================================================================== plugin exports */
 
-static int kernel_count()
+static const RadKernelInfo* registered_kernels(int& count)
 {
 #ifdef RAD_CDNA2
-    return NELEM(kKernels) - 2 + cdna2_variant_enabled(Cdna2Variant::HcAr)
-                              + cdna2_variant_enabled(Cdna2Variant::GatherAr);
+    static const auto registered = [] {
+        struct {
+            RadKernelInfo kernels[NELEM(kKernels)];
+            int count;
+        } selected{};
+        // The optional collective rows are consecutive, and GatherAr implies HcAr.
+        const int base_count = NELEM(kKernels) - 3 + cdna2_variant_enabled(Cdna2Variant::HcAr)
+                                                   + cdna2_variant_enabled(Cdna2Variant::GatherAr);
+        for (int i = 0; i < base_count; ++i) selected.kernels[i] = kKernels[i];
+        selected.count = base_count;
+        if (cdna2_variant_enabled(Cdna2Variant::MoeSilu) && cdna2_variant_enabled(Cdna2Variant::Moe))
+            selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 1];
+        return selected;
+    }();
+    count = registered.count;
+    return registered.kernels;
 #else
-    return NELEM(kKernels);
+    count = NELEM(kKernels);
+    return kKernels;
 #endif
 }
 
 static const RadKernelSchemaSubset& plugin_schemas(void)
 {
-    static const RadKernelSchemaSubset sub =
-        rad_build_kernel_schema_subset(kKernels, kernel_count());
+    static const RadKernelSchemaSubset sub = [] {
+        int count;
+        const auto* rows = registered_kernels(count);
+        return rad_build_kernel_schema_subset(rows, count);
+    }();
     return sub;
 }
 
@@ -1008,13 +1038,17 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i)
 
 extern "C" int rad_kernel_count(void)
 {
-    return kernel_count();
+    int count;
+    registered_kernels(count);
+    return count;
 }
 
 extern "C" const RadKernelInfo* rad_kernel_at(int i)
 {
-    if (i < 0 || i >= rad_kernel_count()) return nullptr;
-    return &kKernels[i];
+    int count;
+    const auto* rows = registered_kernels(count);
+    if (i < 0 || i >= count) return nullptr;
+    return &rows[i];
 }
 
 extern "C" int rad_kernel_concurrent(int i)

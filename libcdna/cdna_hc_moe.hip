@@ -320,6 +320,39 @@ __global__ void moe_gemv_bf16_kernel(const uint16_t* a, const void* weights,
     if (lane == 0) y[(int64_t)slot * y_ld + col] = f32_to_bf16(value);
 }
 
+/* One Wave64 produces a gate/up pair. Each half wave uses the unchanged
+ * expert GEMV reduction, and the gate leader applies SwiGLU after both BF16
+ * rounding points. The paired accumulators never leave the wave. */
+__global__ void moe_gemv_silu_bf16_kernel(const uint16_t* a, const void* weights,
+                                         const int32_t* sorted, const int32_t* offsets,
+                                         uint16_t* y, int n, int k, int experts, int top_k,
+                                         int64_t a_rows, int64_t a_ld, int64_t w_step,
+                                         int64_t w_ld, int64_t y_ld)
+{
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x % kWave;
+    const int col = blockIdx.x * (blockDim.x / kWave) + threadIdx.x / kWave;
+    if (col >= n) return;
+
+    uint16_t value = 0;
+    if (slot < offsets[experts]) {
+        const int token = sorted[slot];
+        const int64_t row = token < 0 ? -1 : token / top_k;
+        const auto* w = moe_weight_at(weights, w_step, moe_expert_at(slot, offsets, experts));
+        if (w && row >= 0 && row < a_rows) {
+            const int weight_col = col + (lane / 32) * n;
+            const float dot = moe_halfwave_dot_bf16(a + row * a_ld, w + weight_col * w_ld, k, lane % 32);
+            const float partner = cdna_xor_lane<32>(dot);
+            if (lane == 0) {
+                const float gate = bf16_to_f32(f32_to_bf16(dot));
+                const float up = bf16_to_f32(f32_to_bf16(partner));
+                value = f32_to_bf16((gate / (1.0f + expf(-gate))) * up);
+            }
+        }
+    }
+    if (lane == 0) y[(int64_t)slot * y_ld + col] = value;
+}
+
 /* One native BF16 MFMA tile starts every 16 rows within an expert's run. We read the
  * offsets on the GPU, so empty experts never touch their weight pointers. */
 __global__ void moe_gemm_bf16_kernel(const uint16_t* a, const void* weights,
@@ -865,7 +898,8 @@ extern "C" int cdna_rad_moe_gather(const RadArgs* a, RadStream s)
 }
 
 #if defined(RAD_CDNA2)
-extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
+template <bool Silu>
+static int cdna_moe_gemm_bf16(const RadArgs* a, RadStream s)
 {
     const RadTensor* x = cdna_opt(a, 0);
     const RadTensor* w = cdna_opt(a, 1);
@@ -884,6 +918,11 @@ extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
     const bool sorted_input = order && std::strcmp(order, "sorted") == 0;
     if (order && !sorted_input && std::strcmp(order, "token") != 0)
         return CDNA_NO(RAD_E_UNSUPPORTED);
+    if constexpr (Silu) {
+        if (!order || sorted_input || n != 1024 || k != 2048 || top_k != 8 ||
+            (experts != 64 && experts != 128))
+            return CDNA_NO(RAD_E_UNSUPPORTED);
+    }
     if (n <= 0 || k <= 0 || k % 8 || experts <= 0 || top_k <= 0 ||
         w->rank != 3 || w->shape[0] < experts || w->shape[1] < n || w->shape[2] < k)
         return CDNA_NO(RAD_E_SHAPE);
@@ -892,8 +931,9 @@ extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
 
     long long rows = 0, slots = 0;
     const auto a_ld = cdna_rows_pitch(x, k, &rows);
-    const auto y_ld = cdna_rows_pitch(y, n, &slots);
-    if (a_ld < k || y_ld < n) return CDNA_NO(RAD_E_STRIDE);
+    const auto y_width = Silu ? n / 2 : n;
+    const auto y_ld = cdna_rows_pitch(y, y_width, &slots);
+    if (a_ld < k || y_ld < y_width) return CDNA_NO(RAD_E_STRIDE);
     if (slots <= 0 || slots > INT32_MAX || n > INT32_MAX || k > INT32_MAX ||
         experts > INT32_MAX || top_k > INT32_MAX ||
         rows < (sorted_input ? slots : (slots + top_k - 1) / top_k) ||
@@ -904,7 +944,12 @@ extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
     auto* dst = static_cast<uint16_t*>(y->data);
     auto* indices = static_cast<const int32_t*>(sorted->data);
     auto* ranges = static_cast<const int32_t*>(offsets->data);
-    if (slots <= top_k * 4) {
+    if constexpr (Silu) {
+        if (slots % top_k != 0 || slots > top_k * 4) return CDNA_NO(RAD_E_SHAPE);
+        CDNA_KLAUNCH(moe_gemv_silu_bf16_kernel, dim3((y_width + 3) / 4, slots), dim3(4 * kWave),
+                     (hipStream_t)s, src, w->data, indices, ranges, dst, (int)y_width, (int)k,
+                     (int)experts, (int)top_k, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+    } else if (slots <= top_k * 4) {
         if (cdna2_variant_enabled(Cdna2Variant::Moe)) {
             CDNA_KLAUNCH(moe_gemv_bf16_kernel<32>, dim3((n + 7) / 8, slots), dim3(4 * kWave), (hipStream_t)s,
                          src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
@@ -920,6 +965,16 @@ extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
                      (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+
+extern "C" int cdna_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
+{
+    return cdna_moe_gemm_bf16<false>(a, s);
+}
+
+extern "C" int cdna_rad_moe_gemm_silu_bf16(const RadArgs* a, RadStream s)
+{
+    return cdna_moe_gemm_bf16<true>(a, s);
 }
 #endif
 

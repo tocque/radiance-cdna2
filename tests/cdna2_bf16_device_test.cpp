@@ -198,6 +198,123 @@ void experts(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k
     CHECK(std::all_of(got.end() - 16, got.end(), [](uint16_t x) { return x == kBf16Sentinel; }));
 }
 
+void routed_silu(const KernelPlugin& plugin, hipStream_t stream, int m, int ne,
+                 int live, bool unaligned, bool benchmark)
+{
+    constexpr int top_k = 8, n = 1024, k = 2048, mid = n / 2;
+    const int slots = m * top_k;
+    const int lda = k + (unaligned ? 3 : 0), ldw = k + (unaligned ? 1 : 0);
+    const int ldy = mid + (unaligned ? 7 : 0), pad = unaligned ? 1 : 0;
+    const int64_t expert_stride = (int64_t)n * ldw;
+    std::vector<int32_t> ids(slots, -1);
+    for (int token = 0; token < m; ++token)
+        for (int j = 0; j < live; ++j)
+            ids[token * top_k + j] = (j * 17 + token * 11 + 1) % ne;
+    const Routing route(ids, ne);
+    const Device<uint16_t> a(input((size_t)m * lda + pad, 7939));
+    const Device<uint16_t> w(input((size_t)top_k * expert_stride + pad, 8731));
+    const Device<int32_t> sorted(route.sorted), offsets(route.offsets);
+    std::vector<const uint16_t*> refs(ne);
+    for (int e = 0; e < ne; ++e) refs[e] = w.p + (e % top_k) * expert_stride + pad;
+    const Device<const uint16_t*> table(refs);
+    const Device<uint16_t> gu(std::vector<uint16_t>((size_t)slots * n, kBf16Sentinel));
+    const std::vector<uint16_t> y_init((size_t)slots * ldy + 16, kBf16Sentinel);
+    const Device<uint16_t> reference(y_init), candidate(y_init);
+
+    const std::array<RadParam, 7> gemm_params = {
+        RAD_INT("M", m), RAD_INT("N", n), RAD_INT("K", k), RAD_INT("n_expert", ne),
+        RAD_INT("top_k", top_k), RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16")
+    };
+    const std::array<RadParam, 3> act_params = {
+        RAD_INT("M", slots), RAD_INT("n", mid), RAD_STR("dtype", "bf16")
+    };
+    const std::array<RadTensor, 5> gemm_tensors = {
+        tens(a.p + pad, RAD_BF16, { m, k }, { lda, 1 }),
+        tens(table.p, RAD_BF16, { ne, n, k }, { 0, ldw, 1 }),
+        tens(sorted.p, RAD_I32, { slots }), tens(offsets.p, RAD_I32, { ne + 1 }),
+        tens(gu.p, RAD_BF16, { slots, n })
+    };
+    const std::array<RadTensor, 2> act_tensors = {
+        gemm_tensors.back(), tens(reference.p, RAD_BF16, { slots, mid }, { ldy, 1 })
+    };
+    auto fused_tensors = gemm_tensors;
+    fused_tensors.back() = tens(candidate.p, RAD_BF16, { slots, mid }, { ldy, 1 });
+    RadArgs projection{};
+    projection.p = gemm_params.data(); projection.n_p = gemm_params.size();
+    projection.t = gemm_tensors.data(); projection.n_t = gemm_tensors.size();
+    RadArgs activation{};
+    activation.p = act_params.data(); activation.n_p = act_params.size();
+    activation.t = act_tensors.data(); activation.n_t = act_tensors.size();
+    RadArgs fused = projection;
+    fused.t = fused_tensors.data();
+    const auto* project = plugin.row_or_throw("moe_gemm_bf16", "moe_gemm", true);
+    const auto* act = plugin.row_or_throw("silu_mul_bf16", "silu_mul", true);
+    const auto* op = plugin.row_or_throw("moe_gemm_silu_bf16", "moe_gemm_silu", true);
+
+    const auto launch = [&](bool use_fused) {
+        if (use_fused) CHECK(op->launch(&fused, stream) == RAD_OK);
+        else {
+            CHECK(project->launch(&projection, stream) == RAD_OK);
+            CHECK(act->launch(&activation, stream) == RAD_OK);
+        }
+    };
+    launch(false);
+    launch(true);
+    hipcheck(hipStreamSynchronize(stream), "finish SwiGLU comparison");
+    const auto want = reference.get();
+    CHECK(candidate.get() == want);
+    for (size_t row = 0; row < (size_t)slots; ++row) {
+        const auto line = want.begin() + row * ldy;
+        if (route.sorted[row] < 0)
+            CHECK(std::all_of(line, line + mid, [](uint16_t x) { return x == 0; }));
+        CHECK(std::all_of(line + mid, line + ldy, [](uint16_t x) { return x == kBf16Sentinel; }));
+    }
+    CHECK(std::all_of(want.end() - 16, want.end(), [](uint16_t x) { return x == kBf16Sentinel; }));
+
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t replay = nullptr;
+    hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture SwiGLU");
+    launch(true);
+    hipcheck(hipStreamEndCapture(stream, &graph), "end SwiGLU capture");
+    hipcheck(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0), "instantiate SwiGLU graph");
+    for (int i = 0; i < 3; ++i) {
+        hipcheck(hipMemcpyAsync(candidate.p, y_init.data(), y_init.size() * sizeof(uint16_t),
+                                hipMemcpyHostToDevice, stream), "reset SwiGLU output");
+        hipcheck(hipGraphLaunch(replay, stream), "replay SwiGLU");
+    }
+    hipcheck(hipStreamSynchronize(stream), "finish SwiGLU replay");
+    CHECK(candidate.get() == want);
+    hipcheck(hipGraphExecDestroy(replay), "destroy SwiGLU replay");
+    hipcheck(hipGraphDestroy(graph), "destroy SwiGLU graph");
+    if (!benchmark) return;
+
+    constexpr int samples = 9, repeats = 64;
+    hipEvent_t start = nullptr, stop = nullptr;
+    hipcheck(hipEventCreate(&start), "create SwiGLU start event");
+    hipcheck(hipEventCreate(&stop), "create SwiGLU stop event");
+    std::array<float, samples> timings[2]{};
+    for (int sample = 0; sample < samples; ++sample) {
+        for (int i = 0; i < 2; ++i) {
+            const bool use_fused = (sample + i) % 2 != 0;
+            for (int warmup = 0; warmup < 3; ++warmup) launch(use_fused);
+            hipcheck(hipEventRecord(start, stream), "start SwiGLU timing");
+            for (int repeat = 0; repeat < repeats; ++repeat) launch(use_fused);
+            hipcheck(hipEventRecord(stop, stream), "stop SwiGLU timing");
+            hipcheck(hipEventSynchronize(stop), "finish SwiGLU timing");
+            float ms = 0;
+            hipcheck(hipEventElapsedTime(&ms, start, stop), "read SwiGLU timing");
+            timings[use_fused][sample] = ms * 1000 / repeats;
+        }
+    }
+    hipcheck(hipEventDestroy(start), "destroy SwiGLU start event");
+    hipcheck(hipEventDestroy(stop), "destroy SwiGLU stop event");
+    for (int arm = 0; arm < 2; ++arm) {
+        std::printf("routed_silu M=%d ne=%d live=%d %s us", m, ne, live, arm ? "fused" : "split");
+        for (float value : timings[arm]) std::printf(" %.3f", value);
+        std::putchar('\n');
+    }
+}
+
 void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact,
             int m, int local, bool shared, bool ties, int base = -1, int top_k = 8)
 {
@@ -340,6 +457,8 @@ void gather(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact
 int main(int argc, char** argv)
 {
     CHECK(argc == 2 || argc == 3);
+    const bool silu_bench = argc == 3 && std::strcmp(argv[2], "--silu-bench") == 0;
+    const bool silu_check = argc == 3 && std::strcmp(argv[2], "--silu-check") == 0;
     int count = 0, device = -1;
     if (hipGetDeviceCount(&count) == hipSuccess) {
         for (int i = 0; i < count; ++i) {
@@ -351,9 +470,24 @@ int main(int argc, char** argv)
     if (device < 0) return 77;
     hipcheck(hipSetDevice(device), "select gfx90a");
     KernelPlugin plugin;
-    plugin.open_or_throw(argv[1], false);
+    plugin.open_or_throw(argv[1], silu_bench || silu_check);
     hipStream_t stream = nullptr;
     hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (silu_bench || silu_check) {
+        if (silu_bench) {
+            for (int live : { 0, 1, 2, 4, 8 }) routed_silu(plugin, stream, 1, 64, live, false, true);
+            routed_silu(plugin, stream, 1, 128, 4, false, true);
+        } else {
+            routed_silu(plugin, stream, 1, 64, 0, false, false);
+            routed_silu(plugin, stream, 1, 64, 1, false, false);
+            routed_silu(plugin, stream, 2, 128, 4, true, false);
+            routed_silu(plugin, stream, 3, 64, 2, false, false);
+            routed_silu(plugin, stream, 4, 128, 8, false, false);
+        }
+        hipcheck(hipStreamDestroy(stream), "destroy stream");
+        std::puts("CDNA2 routed BF16 SwiGLU matches split projection and activation byte for byte");
+        return 0;
+    }
     std::ofstream file;
     std::ofstream* exact = nullptr;
     if (argc == 3) {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <functional>
 #include <thread>
 
@@ -292,6 +293,10 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
         copy(de, experts);
         copy(ds, shared);
         copy(dg, gates);
+        hipcheck(hipStreamSynchronize(queue), "finish HC inputs");
+        ranks.arrive_and_wait();
+        // Make each rank arrive late in turn so the other ranks wait on its ticket.
+        if (rank == pass % world) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         hipcheck(hipGraphLaunch(exec, queue), "replay fused HC");
         hipcheck(hipStreamSynchronize(queue), "finish fused HC replay");
         CHECK(dh.get() == ref_h.get());  /* Includes residual padding. */
@@ -331,7 +336,8 @@ void check_hc(const KernelPlugin& plugin, const std::vector<int>& devices, bool 
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool require_hc = argc == 3 && std::strcmp(argv[2], "--require-hc") == 0;
+    const bool require_tp4 = argc == 3 && std::strcmp(argv[2], "--require-tp4") == 0;
+    const bool require_hc = require_tp4 || (argc == 3 && std::strcmp(argv[2], "--require-hc") == 0);
     CHECK(argc == 2 || require_hc);
     std::vector<int> devices;
     int count = 0;
@@ -342,8 +348,9 @@ int main(int argc, char** argv) {
             if (std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0) devices.push_back(id);
         }
     }
-    if (devices.size() != 2 && devices.size() != 4) {
-        std::printf("requires two or four visible gfx90a GCDs, got %zu\n", devices.size());
+    if (devices.size() != 4 && (require_tp4 || devices.size() != 2)) {
+        std::printf("requires %s visible gfx90a GCDs, got %zu\n",
+                    require_tp4 ? "four" : "two or four", devices.size());
         return 77;
     }
 

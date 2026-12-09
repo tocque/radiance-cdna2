@@ -16,6 +16,8 @@ enum class Cdna2Variant : unsigned {
     HcUp        = 1u << 8,
     Router      = 1u << 9,
     HcNormSplit = 1u << 10,
+    HcPeerWait  = 1u << 11,
+    MoeSilu     = 1u << 12,
 };
 
 inline bool cdna2_variant_enabled(Cdna2Variant variant)
@@ -26,7 +28,8 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
                                   static_cast<unsigned>(Cdna2Variant::HcNormSplit) |
                                   static_cast<unsigned>(Cdna2Variant::HcDown) |
                                   static_cast<unsigned>(Cdna2Variant::HcUp) |
-                                  static_cast<unsigned>(Cdna2Variant::Router);
+                                  static_cast<unsigned>(Cdna2Variant::Router) |
+                                  static_cast<unsigned>(Cdna2Variant::HcPeerWait);
     static const unsigned enabled = [] {
         const auto* env = std::getenv("RADIANCE_CDNA2_VARIANTS");
         if (!env || !*env) return defaults;
@@ -45,6 +48,8 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
             { "hc-up", Cdna2Variant::HcUp },
             { "router", Cdna2Variant::Router },
             { "hc-norm-split", Cdna2Variant::HcNormSplit },
+            { "hc-peer-wait", Cdna2Variant::HcPeerWait },
+            { "moe-silu", Cdna2Variant::MoeSilu },
         };
         unsigned selected = 0;
         while (!list.empty()) {

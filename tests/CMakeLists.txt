@@ -751,7 +751,7 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
   set_tests_properties(cdna2_variants_selftest PROPERTIES
     LABELS "fast;unit"
     TIMEOUT ${RAD_TEST_TIMEOUT}
-    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home;RADIANCE_CDNA2_VARIANTS=gather-ar,chain")
+    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home;RADIANCE_CDNA2_VARIANTS=gather-ar,chain,moe,moe-silu")
 endif()
 
 # libcdna's runtime-LoRA rows on a gfx908 card (tests/cdna_lora_device_test.cpp): lora_cases.h's
@@ -799,6 +799,15 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=two-shot,gather-ar")
 
+  add_test(NAME cdna2_hc_peer_wait_card
+           COMMAND cdna2_collective_device_test $<TARGET_FILE:libcdna2> --require-tp4)
+  set_tests_properties(cdna2_hc_peer_wait_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=gather-ar,hc-peer-wait")
+
   add_executable(cdna2_chain_device_test cdna2_chain_device_test.cpp)
   set_target_properties(cdna2_chain_device_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
@@ -817,7 +826,7 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
   set_target_properties(cdna2_bf16_device_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   target_link_libraries(cdna2_bf16_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
-  add_dependencies(cdna2_bf16_device_test libcdna2)
+  add_dependencies(cdna2_bf16_device_test libcdna2 libgeneric)
   add_test(NAME cdna2_bf16_device_test_card
            COMMAND cdna2_bf16_device_test $<TARGET_FILE:libcdna2>)
   set_tests_properties(cdna2_bf16_device_test_card PROPERTIES
@@ -826,6 +835,15 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=gemm,moe,router")
+
+  add_test(NAME cdna2_bf16_silu_card
+           COMMAND cdna2_bf16_device_test $<TARGET_FILE:libcdna2> --silu-check)
+  set_tests_properties(cdna2_bf16_silu_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=moe,moe-silu")
 
   add_executable(cdna2_hc_device_test cdna2_hc_device_test.cpp)
   set_target_properties(cdna2_hc_device_test PROPERTIES
