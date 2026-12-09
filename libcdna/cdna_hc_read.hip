@@ -31,6 +31,8 @@
 #include "rad_planes.h"
 #if defined(RAD_CDNA2)
 #include "cdna2_chain.h"
+#include "cdna2_hc_down.h"
+#include "cdna2_hc_norm.h"
 #include "cdna2_mfma.h"
 #endif
 
@@ -705,12 +707,24 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                      eps, wadd)
 #if defined(RAD_CDNA2)
         if (rc <= 4 && n % 4 == 0 && down->dtype == RAD_BF16 && up->dtype == RAD_BF16) {
+            const bool qwen4_decode = rows <= 4 && n == 2048 && hc == 4 && lr == 256 && !q && !rq;
             auto launch_read = [&](auto tag) {
                 using Chain = decltype(tag);
-                HC_NORM(hc_norm_kernel<Chain>);
-                CDNA_KLAUNCH(hc_down_bf16_small_kernel<Chain>, dim3((unsigned)(lr / 2), (unsigned)rc),
-                             dim3(2 * kWave), st, Nb, static_cast<const uint16_t*>(down->data), db,
-                             (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
+                const bool use_hc_variants = !Chain::on && qwen4_decode;
+                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNorm)) {
+                    HC_NORM(cdna2_hc_norm_qwen4_kernel);
+                } else {
+                    HC_NORM(hc_norm_kernel<Chain>);
+                }
+                const auto* weights = static_cast<const uint16_t*>(down->data);
+                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcDown) &&
+                    cdna_aligned(Nb, 4) && cdna_aligned(weights, 4) && down->stride[0] % 2 == 0) {
+                    cdna2_hc_down(Nb, weights, db, rc, down->stride[0], st);
+                } else {
+                    CDNA_KLAUNCH(hc_down_bf16_small_kernel<Chain>, dim3((unsigned)(lr / 2), (unsigned)rc),
+                                 dim3(2 * kWave), st, Nb, weights, db,
+                                 (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
+                }
                 CDNA_KLAUNCH(hc_up_mix_bf16_small_kernel<Chain>, dim3((unsigned)(n / 4), (unsigned)rc),
                              dim3(4 * kWave), st, db, static_cast<const uint16_t*>(up->data), Nb,
                              static_cast<uint16_t*>(x->data) + r0 * xrow, (int)n, (int)hc, (int)lr,

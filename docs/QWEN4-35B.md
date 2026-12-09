@@ -45,9 +45,9 @@ models:
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
 `RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. The MI250 defaults enable
-`gather-ar,moe`, including the underlying `hc-ar` fusion. Use `baseline` for the original CDNA2
-paths, or a comma-separated list to select variants explicitly. `two-shot`, `gemm` and `chain`
-are opt-in.
+`gather-ar,moe,hc-norm,hc-down`, including the underlying `hc-ar` fusion. Use `baseline` for the
+original CDNA2 paths, or a comma-separated list to select variants explicitly. `two-shot`,
+`gemm` and `chain` are opt-in.
 
 | Variant | Eligible paths |
 |---|---|
@@ -57,6 +57,8 @@ are opt-in.
 | `gemm` | 16-lane vectorized BF16 GEMV for wide projections with up to four token rows |
 | `moe` | Vectorized small expert GEMV, combined router and shared-gate projections, and single-kernel gather for small routed batches |
 | `chain` | Native BF16 hyper-connection read and h256 paged decode dispatches on AQL |
+| `hc-norm` | Unchained Qwen4 BF16 HC read with up to four rows. Assigns one wave to each RMS norm and injection gate |
+| `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Pipelines scalar dot products for odd row counts and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
 
 ## RDNA4 conversion and calibration
 

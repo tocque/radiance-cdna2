@@ -11,13 +11,17 @@ enum class Cdna2Variant : unsigned {
     Gemm     = 1u << 3,
     Moe      = 1u << 4,
     Chain    = 1u << 5,
+    HcNorm   = 1u << 6,
+    HcDown   = 1u << 7,
 };
 
 inline bool cdna2_variant_enabled(Cdna2Variant variant)
 {
     constexpr unsigned defaults = static_cast<unsigned>(Cdna2Variant::HcAr) |
                                   static_cast<unsigned>(Cdna2Variant::GatherAr) |
-                                  static_cast<unsigned>(Cdna2Variant::Moe);
+                                  static_cast<unsigned>(Cdna2Variant::Moe) |
+                                  static_cast<unsigned>(Cdna2Variant::HcNorm) |
+                                  static_cast<unsigned>(Cdna2Variant::HcDown);
     static const unsigned enabled = [] {
         const auto* env = std::getenv("RADIANCE_CDNA2_VARIANTS");
         if (!env || !*env) return defaults;
@@ -31,6 +35,8 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
             { "gemm", Cdna2Variant::Gemm },
             { "moe", Cdna2Variant::Moe },
             { "chain", Cdna2Variant::Chain },
+            { "hc-norm", Cdna2Variant::HcNorm },
+            { "hc-down", Cdna2Variant::HcDown },
         };
         unsigned selected = 0;
         while (!list.empty()) {
