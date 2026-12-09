@@ -5,8 +5,14 @@
 #include <math.h>
 
 #include "cdna_common.h"
+#include "cdna_launch.h"
 
 namespace {
+
+constexpr int kHcNormWidth = 2048;
+constexpr int kHcNormStreams = 4;
+constexpr int kHcNormHidden = kHcNormWidth * kHcNormStreams;
+constexpr int kHcNormThreads = kWave * kHcNormStreams;
 
 /* Match hc_read's BF16 rounding, including its handling of nonfinite values. */
 __device__ __forceinline__ uint16_t cdna2_hc_norm_to_bf16(float f)
@@ -81,6 +87,80 @@ cdna2_hc_norm_qwen4_kernel(const uint16_t* __restrict__ h, long long hrow,
         const float gate = 1.0f / (1.0f + expf(-v));
         inj[(long long)row * inj_ld + stream] = cdna2_hc_norm_to_bf16(2.0f * gate);
     }
+}
+
+/* Preserve the four Wave64 sums and their left-to-right addition order. */
+__device__ __forceinline__ float cdna2_hc_norm_block_sum(float value, float* part)
+{
+    const float sum = wave_sum(value);
+    if (threadIdx.x % kWave == 0) part[threadIdx.x / kWave] = sum;
+    __syncthreads();
+    return ((part[0] + part[1]) + part[2]) + part[3];
+}
+
+/* One block per stream lets all four streams of even a single row run on separate CUs. */
+template <bool F32>
+__global__ void __launch_bounds__(kHcNormThreads)
+cdna2_hc_norm_stream_kernel(const uint16_t* __restrict__ h, int64_t hrow,
+                            const void* __restrict__ w, uint16_t* __restrict__ N,
+                            float eps, float wadd)
+{
+    __shared__ float part[kHcNormStreams];
+    constexpr int visits = kHcNormWidth / kHcNormThreads;
+    const int row = blockIdx.x, stream = blockIdx.y;
+    const int lane = threadIdx.x;
+    const auto* hr = h + row * hrow + stream * kHcNormWidth;
+    float values[visits], squares = 0.0f;
+#pragma unroll
+    for (int i = 0; i < visits; ++i) {
+        values[i] = bf16_to_f32(hr[lane + i * kHcNormThreads]);
+        squares = fmaf(values[i], values[i], squares);
+    }
+    const float sum = cdna2_hc_norm_block_sum(squares, part);
+    const float scale = 1.0f / sqrtf(sum / (float)kHcNormWidth + eps);
+    auto* Nr = N + row * kHcNormHidden + stream * kHcNormWidth;
+#pragma unroll
+    for (int i = 0; i < visits; ++i) {
+        const int j = lane + i * kHcNormThreads;
+        const int gain_index = stream * kHcNormWidth + j;
+        const float gain = F32 ? static_cast<const float*>(w)[gain_index]
+                               : bf16_to_f32(static_cast<const uint16_t*>(w)[gain_index]);
+        Nr[j] = cdna2_hc_norm_to_bf16(values[i] * scale * (gain + wadd));
+    }
+}
+
+/* Each gate independently reduces the BF16-rounded norms in the original lane order. */
+__global__ void __launch_bounds__(kHcNormThreads)
+cdna2_hc_inject_gate_kernel(const uint16_t* __restrict__ N, const uint16_t* __restrict__ injw,
+                            int64_t injw_ld, uint16_t* __restrict__ inj, int64_t inj_ld)
+{
+    __shared__ float part[kHcNormStreams];
+    const int row = blockIdx.x, gate = blockIdx.y;
+    const auto* Nr = N + row * kHcNormHidden;
+    const auto* iw = injw + gate * injw_ld;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int i = threadIdx.x; i < kHcNormHidden; i += kHcNormThreads)
+        acc = fmaf(bf16_to_f32(Nr[i]), bf16_to_f32(iw[i]), acc);
+    const float dot = cdna2_hc_norm_block_sum(acc, part);
+    if (threadIdx.x == 0) {
+        const float gate_value = 1.0f / (1.0f + expf(-dot / (float)kHcNormStreams));
+        inj[row * inj_ld + gate] = cdna2_hc_norm_to_bf16(2.0f * gate_value);
+    }
+}
+
+inline void cdna2_hc_norm_split(const uint16_t* h, int64_t hrow, const void* w, bool f32,
+                                const uint16_t* injw, int64_t injw_ld, uint16_t* N,
+                                uint16_t* inj, int64_t inj_ld, int rows,
+                                float eps, float wadd, hipStream_t stream)
+{
+    const dim3 grid(rows, kHcNormStreams), block(kHcNormThreads);
+    if (f32)
+        CDNA_KLAUNCH(cdna2_hc_norm_stream_kernel<true>, grid, block, stream, h, hrow, w, N, eps, wadd);
+    else
+        CDNA_KLAUNCH(cdna2_hc_norm_stream_kernel<false>, grid, block, stream, h, hrow, w, N, eps, wadd);
+    if (injw)
+        CDNA_KLAUNCH(cdna2_hc_inject_gate_kernel, grid, block, stream, N, injw, injw_ld, inj, inj_ld);
 }
 
 } // namespace

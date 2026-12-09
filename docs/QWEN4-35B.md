@@ -45,9 +45,9 @@ models:
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
 `RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. The MI250 defaults enable
-`gather-ar,moe,hc-norm,hc-down`, including the underlying `hc-ar` fusion. Use `baseline` for the
-original CDNA2 paths, or a comma-separated list to select variants explicitly. `two-shot`,
-`gemm` and `chain` are opt-in.
+`gather-ar,moe,hc-norm-split,hc-down,hc-up,router`, including the underlying `hc-ar` fusion.
+Use `baseline` for the original CDNA2 paths, or a comma-separated list to select variants
+explicitly. `two-shot`, `gemm` and `chain` are opt-in.
 
 | Variant | Eligible paths |
 |---|---|
@@ -58,7 +58,10 @@ original CDNA2 paths, or a comma-separated list to select variants explicitly. `
 | `moe` | Vectorized small expert GEMV, combined router and shared-gate projections, and single-kernel gather for small routed batches |
 | `chain` | Native BF16 hyper-connection read and h256 paged decode dispatches on AQL |
 | `hc-norm` | Unchained Qwen4 BF16 HC read with up to four rows. Assigns one wave to each RMS norm and injection gate |
+| `hc-norm-split` | Unchained Qwen4 BF16 HC read with up to four rows. Runs the four stream norms and the optional injection gates in separate dispatches. Takes precedence over `hc-norm` |
 | `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Pipelines scalar dot products for odd row counts and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
+| `hc-up` | Unchained Qwen4 BF16 HC up projection and mix with up to four rows. Uses one Wave64 per channel to compute its four gates in parallel in the original FP32 order |
+| `router` | One-wave stable local scatter for a single router row with at most 256 experts, 128 local experts, and top-k up to 8 |
 
 ## RDNA4 conversion and calibration
 

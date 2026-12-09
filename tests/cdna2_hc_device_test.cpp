@@ -98,7 +98,7 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
 {
     constexpr int x_pitch = kWidth + 11;
     constexpr int inject_pitch = kStreams + 3;
-    constexpr int up_pitch = kLowRank + 8;
+    const int up_pitch = kLowRank + (odd_pitch ? 5 : 8);
     const int h_pitch = kHidden + (odd_pitch ? 3 : 16);
     const int down_pitch = kHidden + (odd_pitch ? 5 : 2);
     const int injw_pitch = kHidden + (odd_pitch ? 7 : 24);

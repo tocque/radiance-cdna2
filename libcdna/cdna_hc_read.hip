@@ -33,6 +33,7 @@
 #include "cdna2_chain.h"
 #include "cdna2_hc_down.h"
 #include "cdna2_hc_norm.h"
+#include "cdna2_hc_up.h"
 #include "cdna2_mfma.h"
 #endif
 
@@ -711,7 +712,14 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
             auto launch_read = [&](auto tag) {
                 using Chain = decltype(tag);
                 const bool use_hc_variants = !Chain::on && qwen4_decode;
-                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNorm)) {
+                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNormSplit)) {
+                    cdna2_hc_norm_split(static_cast<const uint16_t*>(h->data) + r0 * hrow,
+                                        hrow, w->data, w->dtype == RAD_F32,
+                                        injw ? static_cast<const uint16_t*>(injw->data) : nullptr,
+                                        injw_ld, Nb, inj ? static_cast<uint16_t*>(inj->data) + r0 * inj_ld
+                                                        : nullptr,
+                                        inj_ld, rc, eps, wadd, st);
+                } else if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNorm)) {
                     HC_NORM(cdna2_hc_norm_qwen4_kernel);
                 } else {
                     HC_NORM(hc_norm_kernel<Chain>);
@@ -725,10 +733,16 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                                  dim3(2 * kWave), st, Nb, weights, db,
                                  (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
                 }
-                CDNA_KLAUNCH(hc_up_mix_bf16_small_kernel<Chain>, dim3((unsigned)(n / 4), (unsigned)rc),
-                             dim3(4 * kWave), st, db, static_cast<const uint16_t*>(up->data), Nb,
-                             static_cast<uint16_t*>(x->data) + r0 * xrow, (int)n, (int)hc, (int)lr,
-                             up->stride[0], xrow);
+                const auto* up_weights = static_cast<const uint16_t*>(up->data);
+                auto* out = static_cast<uint16_t*>(x->data) + r0 * xrow;
+                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcUp) &&
+                    cdna_aligned(db, 8) && cdna_aligned(up_weights, 8) && up->stride[0] % 4 == 0) {
+                    cdna2_hc_up(db, up_weights, Nb, out, rc, up->stride[0], xrow, st);
+                } else {
+                    CDNA_KLAUNCH(hc_up_mix_bf16_small_kernel<Chain>, dim3((unsigned)(n / 4), (unsigned)rc),
+                                 dim3(4 * kWave), st, db, up_weights, Nb, out, (int)n, (int)hc, (int)lr,
+                                 up->stride[0], xrow);
+                }
             };
             if (rows <= 4 && !q && !rq && cdna2_chain_requested(a)) launch_read(r4dchain{});
             else launch_read(GenUnchained{});

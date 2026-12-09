@@ -5,14 +5,17 @@
 #include <string_view>
 
 enum class Cdna2Variant : unsigned {
-    TwoShot  = 1u << 0,
-    HcAr     = 1u << 1,
-    GatherAr = 1u << 2,
-    Gemm     = 1u << 3,
-    Moe      = 1u << 4,
-    Chain    = 1u << 5,
-    HcNorm   = 1u << 6,
-    HcDown   = 1u << 7,
+    TwoShot     = 1u << 0,
+    HcAr        = 1u << 1,
+    GatherAr    = 1u << 2,
+    Gemm        = 1u << 3,
+    Moe         = 1u << 4,
+    Chain       = 1u << 5,
+    HcNorm      = 1u << 6,
+    HcDown      = 1u << 7,
+    HcUp        = 1u << 8,
+    Router      = 1u << 9,
+    HcNormSplit = 1u << 10,
 };
 
 inline bool cdna2_variant_enabled(Cdna2Variant variant)
@@ -20,8 +23,10 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
     constexpr unsigned defaults = static_cast<unsigned>(Cdna2Variant::HcAr) |
                                   static_cast<unsigned>(Cdna2Variant::GatherAr) |
                                   static_cast<unsigned>(Cdna2Variant::Moe) |
-                                  static_cast<unsigned>(Cdna2Variant::HcNorm) |
-                                  static_cast<unsigned>(Cdna2Variant::HcDown);
+                                  static_cast<unsigned>(Cdna2Variant::HcNormSplit) |
+                                  static_cast<unsigned>(Cdna2Variant::HcDown) |
+                                  static_cast<unsigned>(Cdna2Variant::HcUp) |
+                                  static_cast<unsigned>(Cdna2Variant::Router);
     static const unsigned enabled = [] {
         const auto* env = std::getenv("RADIANCE_CDNA2_VARIANTS");
         if (!env || !*env) return defaults;
@@ -37,6 +42,9 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
             { "chain", Cdna2Variant::Chain },
             { "hc-norm", Cdna2Variant::HcNorm },
             { "hc-down", Cdna2Variant::HcDown },
+            { "hc-up", Cdna2Variant::HcUp },
+            { "router", Cdna2Variant::Router },
+            { "hc-norm-split", Cdna2Variant::HcNormSplit },
         };
         unsigned selected = 0;
         while (!list.empty()) {

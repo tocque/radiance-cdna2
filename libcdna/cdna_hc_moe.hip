@@ -681,6 +681,45 @@ router_topk_scatter_kernel(const uint16_t* __restrict__ lg, long long ldl, int32
     scatter_body(ids, sorted, off, cnt, M * k, nl, base);
 }
 
+#if defined(RAD_CDNA2)
+constexpr int kRouterDecodeTopK = 8;
+constexpr int kRouterDecodeLocal = 2 * kWave;
+
+/* One wave selects the token's routes, then builds its stable local scatter by counting at
+ * most eight ids. The original slot order breaks ties between slots of the same expert. */
+__global__ void __launch_bounds__(kWave)
+router_topk_scatter_m1_kernel(const uint16_t* lg, long long ldl, int32_t* ids,
+                              uint16_t* w, int ne, int k, int norm,
+                              int32_t* sorted, int32_t* off, int32_t* cnt, int nl, int base)
+{
+    const int lane = (int)threadIdx.x;
+    rt_row<4>(lg, ldl, ids, w, 0, ne, k, norm, lane);
+    __syncthreads();
+
+    const uint32_t id = lane < k ? (uint32_t)ids[lane] - (uint32_t)base : UINT32_MAX;
+    const int local = id < (uint32_t)nl ? (int)id : -1;
+    const int live = __popcll(__ballot(local >= 0));
+    int off_lo = 0, off_hi = 0, cnt_lo = 0, cnt_hi = 0, pos = 0;
+#pragma unroll
+    for (int j = 0; j < kRouterDecodeTopK; ++j) {
+        const int other = __builtin_amdgcn_readlane(local, j);
+        if (other >= 0) {
+            off_lo += other < lane;
+            off_hi += other < lane + kWave;
+            cnt_lo += other == lane;
+            cnt_hi += other == lane + kWave;
+            pos += other < local || (other == local && j < lane);
+        }
+    }
+
+    if (lane < nl) { off[lane] = off_lo; cnt[lane] = cnt_lo; }
+    if (lane + kWave < nl) { off[lane + kWave] = off_hi; cnt[lane + kWave] = cnt_hi; }
+    if (lane == 0) off[nl] = live;
+    if (local >= 0) sorted[pos] = lane;
+    if (lane >= live && lane < k) sorted[lane] = -1;
+}
+#endif
+
 }  // namespace
 
 /* ================================================================== launchers */
@@ -1015,6 +1054,16 @@ extern "C" int cdna_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s)
             if (rc != RAD_OK) return CDNA_NO(rc);
         }
     }
+#if defined(RAD_CDNA2)
+    if (M == 1 && ne <= 256 && base <= ne && k <= kRouterDecodeTopK && nl <= kRouterDecodeLocal &&
+        cdna2_variant_enabled(Cdna2Variant::Router)) {
+        CDNA_KLAUNCH(router_topk_scatter_m1_kernel, dim3(1), dim3(kWave), st,
+                     (const uint16_t*)lg->data, ldl, (int32_t*)ids->data, (uint16_t*)ew->data,
+                     (int)ne, (int)k, norm, (int32_t*)sorted->data, (int32_t*)off->data,
+                     (int32_t*)cnt->data, (int)nl, (int)base);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+#endif
     if (M <= kScatWaves) {
         if (ne <= 256)
             CDNA_KLAUNCH(router_topk_scatter_kernel<4>, dim3(1), dim3(kScatThreads), st,

@@ -199,11 +199,11 @@ void experts(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k
 }
 
 void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact,
-            int m, int local, bool shared, bool ties)
+            int m, int local, bool shared, bool ties, int base = -1, int top_k = 8)
 {
-    constexpr int n = 256, k = 2048, top_k = 8;
+    constexpr int n = 256, k = 2048;
     constexpr int lda = k + 8, ldw = k + 8, ldl = n + 4, ldg = 3;
-    const int base = n - local;
+    if (base < 0) base = n - local;
     const auto x = input((size_t)m * lda, 1887);
     const auto w = ties ? std::vector<uint16_t>((size_t)n * ldw) : input((size_t)n * ldw, 1789);
     const auto wg = input(ldw, 9025);
@@ -381,6 +381,12 @@ int main(int argc, char** argv)
     experts(plugin, stream, 17, 73, 24, 11, false, false, 8);
 
     router(plugin, stream, exact, 1, 64, true, true);
+    router(plugin, stream, exact, 1, 128, true, true, 0);
+    router(plugin, stream, exact, 1, 64, false, true, 4);
+    router(plugin, stream, exact, 1, 128, true, false);
+    router(plugin, stream, exact, 1, 129, true, false);
+    router(plugin, stream, exact, 1, 64, true, false, 257);
+    router(plugin, stream, exact, 1, 64, true, false, -1, 9);
     router(plugin, stream, exact, 4, 128, true, false);
     router(plugin, stream, exact, 16, 64, true, false);
     router(plugin, stream, exact, 17, 128, true, false);
