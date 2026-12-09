@@ -135,6 +135,12 @@ static const RadConstraint cDequantI8[] = {
 static const RadConstraint cGemmM16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16), C_DIV("K", 8), C_GE("N", 1)
 };
+#ifdef RAD_CDNA2
+static const RadConstraint cGdnInputAb[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 4), C_GE("K", 8), C_DIV("K", 8),
+    C_GE("N", 512), C_GE("ab_n", 5), C_LE("ab_n", 511)
+};
+#endif
 static const RadConstraint cGemmM16F16[] = {
     C_IN("dtype", "f16"), C_GE("M", 1), C_LE("M", 16), C_DIV("K", 8), C_GE("N", 1)
 };
@@ -449,7 +455,12 @@ static const RadKernelInfo kKernels[] = {
       "conv width 4, head_k/head_v 128; the two rows' own limits",
       "as gdn_conv_update_w4_h128_bf16 and gdn_recurrent_update_k128_v128_bf16",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnConvRecurrent), NOTUNE,
-      nullptr, nullptr, cdna_rad_gdn_conv_recurrent_update, cdna_rad_gdn_conv_recurrent_update_scratch,
+#ifdef RAD_CDNA2
+      cdna2_gdn_per_head_init, cdna2_gdn_per_head_fini,
+#else
+      nullptr, nullptr,
+#endif
+      cdna_rad_gdn_conv_recurrent_update, cdna_rad_gdn_conv_recurrent_update_scratch,
       nullptr, nullptr, nullptr },
     { "gdn_recurrent_update_k128_v128_bf16", "gdn_recurrent_update", "gdn",
       "gdn decode recurrence with the folded gated RMS norm; per_candidate and anchor state forms",
@@ -961,7 +972,7 @@ static const RadKernelInfo kKernels[] = {
       "world_size=2 or 4", "flat or row-interleaved x -> y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY - 1, ROW(cAllGatherHost), NOTUNE,
       cdna_collective_host_init, cdna_collective_fini, cdna_rad_all_gather, nullptr, nullptr, nullptr, nullptr },
-    /* Keep the optional fusions last, in dependency order, for kernel_count(). */
+    /* Keep the optional rows last, with the collective rows first in dependency order. */
     { "cdna2_ar_hc_write", "ar_hc_write", "norm",
       "exact all-reduce in rank order followed by the gated residual write",
       "world_size=2 or 4, n=2048, hc=4, P2P, exact wire", "bf16 y, inj and h",
@@ -982,6 +993,12 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeGemmSiluBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_silu_bf16, nullptr, nullptr, nullptr,
       cdna_shape_moe_gemm_silu },
+    { "gdn_input_ab_bf16", "gdn_input_ab", "gdn",
+      "GDN main input and a/b GEMMs in separate CTA regions of one dispatch",
+      "M <= 4, K a multiple of 8, N >= 512, 5 <= ab_n <= 511",
+      "bf16 a, weights and separate outputs, fp32 accumulation",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnInputAb), tGemmM16, NELEM(tGemmM16), nullptr,
+      nullptr, nullptr, cdna_rad_gdn_input_ab_bf16, nullptr, nullptr, nullptr, cdna_shape_gdn_input_ab },
 #endif
 };
 
@@ -998,11 +1015,13 @@ static const RadKernelInfo* registered_kernels(int& count)
             int count;
         } selected{};
         // The optional collective rows are consecutive, and GatherAr implies HcAr.
-        const int base_count = NELEM(kKernels) - 3 + cdna2_variant_enabled(Cdna2Variant::HcAr)
+        const int base_count = NELEM(kKernels) - 4 + cdna2_variant_enabled(Cdna2Variant::HcAr)
                                                    + cdna2_variant_enabled(Cdna2Variant::GatherAr);
         for (int i = 0; i < base_count; ++i) selected.kernels[i] = kKernels[i];
         selected.count = base_count;
         if (cdna2_variant_enabled(Cdna2Variant::MoeSilu) && cdna2_variant_enabled(Cdna2Variant::Moe))
+            selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 2];
+        if (cdna2_variant_enabled(Cdna2Variant::GdnInputAb))
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 1];
         return selected;
     }();

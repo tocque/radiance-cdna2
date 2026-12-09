@@ -32,6 +32,7 @@
  */
 
 #include <hip/hip_runtime.h>
+#include <cstring>
 #include <math.h>
 #include <stdint.h>
 #include <type_traits>
@@ -41,6 +42,13 @@
 #include "cdna_codecs.h"
 #include "cdna_args.h"
 #include "cdna_launch.h"
+
+#if defined(RAD_CDNA2)
+#include "cdna2_variants.h"
+
+#include <atomic>
+#include <new>
+#endif
 
 namespace {
 
@@ -745,6 +753,77 @@ extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
 }
 
 #if defined(RAD_CDNA2)
+namespace {
+
+struct GdnPerHeadInstance {
+    unsigned* arrivals = nullptr;
+    int device = -1;
+    int world = 0;
+    std::atomic<RadStream> stream{nullptr};
+
+    unsigned* for_stream(RadStream candidate)
+    {
+        if (!candidate || candidate == reinterpret_cast<RadStream>(hipStreamPerThread))
+            return nullptr;
+        RadStream owner = stream.load(std::memory_order_relaxed);
+        // Model tapes replay on the captured queue. The scratch-bearing row is ordered, so
+        // each dispatch completes its two arrivals before the next launch on the queue.
+        if (!owner && stream.compare_exchange_strong(owner, candidate, std::memory_order_relaxed))
+            return arrivals;
+        return owner == candidate ? arrivals : nullptr;
+    }
+};
+
+}  // namespace
+
+extern "C" int cdna2_gdn_per_head_init(const RadParam* p, int n_p, int rank, int world, void** out)
+{
+    if (!out) return RAD_E_INVAL;
+    *out = nullptr;
+    if (!cdna2_variant_enabled(Cdna2Variant::GdnPerHead) ||
+        !cdna2_variant_enabled(Cdna2Variant::GdnFusedB1) ||
+        (world != 2 && world != 4) || rank < 0 || rank >= world)
+        return RAD_OK;
+
+    const int heads = kGdnB1ModelHeads / world;
+    if (rad_param_getdim(p, n_p, "head_k", 0) != kGK ||
+        rad_param_getdim(p, n_p, "head_v", 0) != kGV ||
+        rad_param_getdim(p, n_p, "n_head_v", 0) != heads ||
+        rad_param_geti(p, n_p, "conv_width", 0) != 4)
+        return RAD_OK;
+
+    auto* instance = new (std::nothrow) GdnPerHeadInstance;
+    if (!instance) return RAD_OK;
+    instance->world = world;
+    const size_t bytes = heads / kGdnB1Group * sizeof(unsigned);
+    if (hipGetDevice(&instance->device) != hipSuccess ||
+        hipMalloc(&instance->arrivals, bytes) != hipSuccess ||
+        hipMemset(instance->arrivals, 0, bytes) != hipSuccess ||
+        hipStreamSynchronize(nullptr) != hipSuccess) {
+        if (instance->arrivals) (void)hipFree(instance->arrivals);
+        delete instance;
+        // Allocation is optional. A later grouped launch must not see the init error.
+        (void)hipGetLastError();
+        return RAD_OK;
+    }
+    *out = instance;
+    return RAD_OK;
+}
+
+extern "C" void cdna2_gdn_per_head_fini(void* opaque)
+{
+    auto* instance = static_cast<GdnPerHeadInstance*>(opaque);
+    if (!instance) return;
+    int current = -1;
+    (void)hipGetDevice(&current);
+    if (current == instance->device || hipSetDevice(instance->device) == hipSuccess) {
+        (void)hipFree(instance->arrivals);
+        if (current >= 0 && current != instance->device)
+            (void)hipSetDevice(current);
+    }
+    delete instance;
+}
+
 int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStream stream)
 {
     const int world = ra->world_size;
@@ -790,11 +869,22 @@ int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStre
         (long)cs->stride[0], (unsigned)cs->shape[0], (unsigned)state->shape[0],
     };
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)groups), block(kTHR);
-    if (world == 4)
-        CDNA_KLAUNCH(gdn_conv_recurrent_b1_kernel<kGdnB1ModelHeads / 4>, grid, block, s, p, conv);
-    else
-        CDNA_KLAUNCH(gdn_conv_recurrent_b1_kernel<kGdnB1ModelHeads / 2>, grid, block, s, p, conv);
+    auto* instance = static_cast<GdnPerHeadInstance*>(ra->instance);
+    unsigned* arrivals = instance && instance->world == world ? instance->for_stream(stream) : nullptr;
+    const dim3 block(kTHR);
+    if (arrivals) {
+        const dim3 grid((unsigned)heads);
+        if (world == 4)
+            CDNA_KLAUNCH(gdn_conv_recurrent_b1_per_head_kernel<kGdnB1ModelHeads / 4>, grid, block, s, p, conv, arrivals);
+        else
+            CDNA_KLAUNCH(gdn_conv_recurrent_b1_per_head_kernel<kGdnB1ModelHeads / 2>, grid, block, s, p, conv, arrivals);
+    } else {
+        const dim3 grid((unsigned)groups);
+        if (world == 4)
+            CDNA_KLAUNCH(gdn_conv_recurrent_b1_kernel<kGdnB1ModelHeads / 4>, grid, block, s, p, conv);
+        else
+            CDNA_KLAUNCH(gdn_conv_recurrent_b1_kernel<kGdnB1ModelHeads / 2>, grid, block, s, p, conv);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 #endif

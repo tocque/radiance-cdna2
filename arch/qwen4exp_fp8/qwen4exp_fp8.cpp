@@ -659,6 +659,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the delta net. */
     {
         GdnQ::Config& gc = m.gcfg;
+        gc.fuse_input_ab = true;
         const int64_t nk = meta_int2(meta, "qwen4exp.ssm.key_head_count",
                                      "linear_num_key_heads", 0);
         const int64_t nv = meta_int2(meta, "qwen4exp.ssm.value_head_count",

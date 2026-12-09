@@ -22,6 +22,7 @@
 #include "cdna_launch.h"
 #if defined(RAD_CDNA2)
 #include "cdna2_small_bf16.h"
+#include "cdna2_lm_head.h"
 #endif
 #include "rad_planes.h"
 
@@ -641,6 +642,16 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
         return CDNA_NO(RAD_E_SHAPE);
     if (!cdna_aligned(cdna_p(x), 16) || !cdna_aligned(cdna_p(w), 16) || !cdna_aligned(cdna_p(y), 16))
         return CDNA_NO(RAD_E_ALIGN);
+
+#if defined(RAD_CDNA2)
+    if (y_is_f32 && plain && M == 1 && K == kLmHeadB1K && x_pitch % 8 == 0 && y_pitch % 4 == 0 &&
+        cdna2_variant_enabled(Cdna2Variant::LmHeadB1)) {
+        cdna2_launch_lm_head_b1(static_cast<const uint16_t*>(cdna_p(x)),
+                                static_cast<const uint16_t*>(cdna_p(w)),
+                                static_cast<float*>(cdna_p(y)), (int)N, (hipStream_t)(uintptr_t)s);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+#endif
 
     const int sk = 1, kb = 0, nt = 0;
     const HeadQ* hp = joined ? &h : nullptr;

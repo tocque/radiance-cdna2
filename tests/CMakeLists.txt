@@ -857,13 +857,16 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
   add_executable(cdna2_gdn_b1_device_test cdna2_gdn_b1_device_test.cpp)
   set_target_properties(cdna2_gdn_b1_device_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-  target_link_libraries(cdna2_gdn_b1_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  target_link_libraries(cdna2_gdn_b1_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME}
+                        ${CMAKE_DL_LIBS} Threads::Threads)
   add_dependencies(cdna2_gdn_b1_device_test libcdna2)
   add_test(NAME cdna2_gdn_b1_device_test_card
            COMMAND cdna2_gdn_b1_device_test $<TARGET_FILE:libcdna2>)
   add_test(NAME cdna2_gdn_b1_split_card
            COMMAND cdna2_gdn_b1_device_test $<TARGET_FILE:libcdna2> --split)
-  set_tests_properties(cdna2_gdn_b1_device_test_card cdna2_gdn_b1_split_card PROPERTIES
+  add_test(NAME cdna2_gdn_b1_grouped_card
+           COMMAND cdna2_gdn_b1_device_test $<TARGET_FILE:libcdna2> --grouped)
+  set_tests_properties(cdna2_gdn_b1_device_test_card cdna2_gdn_b1_split_card cdna2_gdn_b1_grouped_card PROPERTIES
     LABELS gpu
     RUN_SERIAL TRUE
     SKIP_RETURN_CODE 77

@@ -22,12 +22,13 @@ __device__ __forceinline__ Cdna2Output<YF32> cdna2_bf16_output(float v)
 /* Each lane group loads one contiguous weight row in 16-byte vectors and shares
  * the load across up to four activations. No LDS or workgroup barriers. */
 template <int LANES, int MT, bool YF32, bool NT>
-__global__ void cdna2_gemv_bf16_kernel(const uint16_t* __restrict__ a,
-                                     const uint16_t* __restrict__ w,
-                                     Cdna2Output<YF32>* __restrict__ y,
-                                     int m, int n, int k, int64_t lda, int64_t ldy)
+__device__ __forceinline__ void cdna2_gemv_bf16_body(const uint16_t* __restrict__ a,
+                                                   const uint16_t* __restrict__ w,
+                                                   Cdna2Output<YF32>* __restrict__ y,
+                                                   int m, int n, int k, int64_t lda, int64_t ldy,
+                                                   int tile)
 {
-    const int col = blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES;
+    const int col = tile * (blockDim.x / LANES) + threadIdx.x / LANES;
     if (col >= n) return;
     const int lane = threadIdx.x % LANES;
     const uint16_t* weight = w + (int64_t)col * k;
@@ -66,6 +67,15 @@ __global__ void cdna2_gemv_bf16_kernel(const uint16_t* __restrict__ a,
                                              (acc[row][2] + acc[row][3]));
         if (lane == 0) y[row * ldy + col] = cdna2_bf16_output<YF32>(sum);
     }
+}
+
+template <int LANES, int MT, bool YF32, bool NT>
+__global__ void cdna2_gemv_bf16_kernel(const uint16_t* __restrict__ a,
+                                     const uint16_t* __restrict__ w,
+                                     Cdna2Output<YF32>* __restrict__ y,
+                                     int m, int n, int k, int64_t lda, int64_t ldy)
+{
+    cdna2_gemv_bf16_body<LANES, MT, YF32, NT>(a, w, y, m, n, k, lda, ldy, blockIdx.x);
 }
 
 template <bool YF32>

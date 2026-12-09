@@ -32,6 +32,7 @@
 #if defined(RAD_CDNA2)
 #include "cdna2_chain.h"
 #include "cdna2_hc_down.h"
+#include "cdna2_hc_down_inject.h"
 #include "cdna2_hc_norm.h"
 #include "cdna2_hc_up.h"
 #include "cdna2_mfma.h"
@@ -712,21 +713,28 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
             auto launch_read = [&](auto tag) {
                 using Chain = decltype(tag);
                 const bool use_hc_variants = !Chain::on && qwen4_decode;
-                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNormSplit)) {
+                const auto* weights = static_cast<const uint16_t*>(down->data);
+                const bool split_norm = use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNormSplit);
+                const bool small_down = use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcDown) &&
+                    cdna_aligned(Nb, 4) && cdna_aligned(weights, 4) && down->stride[0] % 2 == 0;
+                const auto* inj_weights = injw ? static_cast<const uint16_t*>(injw->data) : nullptr;
+                auto* inj_out = inj ? static_cast<uint16_t*>(inj->data) + r0 * inj_ld : nullptr;
+                const bool down_inject = split_norm && small_down && inj_weights &&
+                    cdna2_variant_enabled(Cdna2Variant::HcDownInject);
+                if (split_norm) {
                     cdna2_hc_norm_split(static_cast<const uint16_t*>(h->data) + r0 * hrow,
                                         hrow, w->data, w->dtype == RAD_F32,
-                                        injw ? static_cast<const uint16_t*>(injw->data) : nullptr,
-                                        injw_ld, Nb, inj ? static_cast<uint16_t*>(inj->data) + r0 * inj_ld
-                                                        : nullptr,
-                                        inj_ld, rc, eps, wadd, st);
+                                        down_inject ? nullptr : inj_weights, injw_ld,
+                                        Nb, inj_out, inj_ld, rc, eps, wadd, st);
                 } else if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNorm)) {
                     HC_NORM(cdna2_hc_norm_qwen4_kernel);
                 } else {
                     HC_NORM(hc_norm_kernel<Chain>);
                 }
-                const auto* weights = static_cast<const uint16_t*>(down->data);
-                if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcDown) &&
-                    cdna_aligned(Nb, 4) && cdna_aligned(weights, 4) && down->stride[0] % 2 == 0) {
+                if (down_inject) {
+                    cdna2_hc_down_inject(Nb, weights, down->stride[0], db, inj_weights, injw_ld,
+                                        inj_out, inj_ld, rc, st);
+                } else if (small_down) {
                     cdna2_hc_down(Nb, weights, db, rc, down->stride[0], st);
                 } else {
                     CDNA_KLAUNCH(hc_down_bf16_small_kernel<Chain>, dim3((unsigned)(lr / 2), (unsigned)rc),

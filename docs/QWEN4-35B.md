@@ -45,8 +45,9 @@ models:
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
 `RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. The MI250 defaults enable
-`gather-ar,moe,hc-norm-split,hc-down,hc-up,router,hc-peer-wait,hc-scalar-local-flags,gdn-fused-b1`,
-including the underlying `hc-ar` fusion.
+`gather-ar`, `moe`, `hc-norm-split`, `hc-down`, `hc-up`, `router`, `hc-peer-wait`,
+`hc-scalar-local-flags`, `gdn-fused-b1`, `hc-down-inject`, `gdn-input-ab`,
+`gdn-per-head` and `lm-head-b1`, including the underlying `hc-ar` fusion.
 Use `baseline` for the original CDNA2 paths, or a comma-separated list to select variants
 explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 
@@ -61,11 +62,15 @@ explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 | `hc-norm` | Unchained Qwen4 BF16 HC read with up to four rows. Assigns one wave to each RMS norm and injection gate |
 | `hc-norm-split` | Unchained Qwen4 BF16 HC read with up to four rows. Runs the four stream norms and the optional injection gates in separate dispatches. Takes precedence over `hc-norm` |
 | `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Batches scalar loads for a single row, reuses weights across three rows, and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
+| `hc-down-inject` | Issues the HC down projection and injection gates together after BF16 normalization. Requires the `hc-norm-split` and `hc-down` paths |
 | `hc-up` | Unchained Qwen4 BF16 HC up projection and mix with up to four rows. Uses one Wave64 per channel to compute its four gates in parallel in the original FP32 order |
 | `router` | One-wave stable local scatter for a single router row with at most 256 experts, 128 local experts, and top-k up to 8 |
 | `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
 | `hc-scalar-local-flags` | Peer notification with local polling for single-row BF16 HC collectives with width 2048 and four residual streams on double-buffered MI250 TP2 and TP4 groups. Payloads are read from peer staging |
 | `gdn-fused-b1` | Single-row, non-speculative BF16 GDN convolution and recurrence in one dispatch for the Qwen4 TP2 and TP4 head layouts with FP32 recurrence state. Preserves the BF16 rounding between the two operations |
+| `gdn-input-ab` | Qwen4 combines the plain BF16 QKVZ and a/b projections in one dispatch for up to four rows |
+| `gdn-per-head` | Uses one workgroup per value head on the eligible `gdn-fused-b1` path, with private counters bound to the model's execution stream |
+| `lm-head-b1` | Plain BF16 single-row vocabulary projection at width 2048. Preloads the activation, uses a fixed-width reduction and streams the weights independently of the `gemm` variant |
 | `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for Qwen4 TP2/TP4, up to four token rows. Keeps the two BF16 projection roundings and requires `moe` |
 
 At TP4, add the following model option to try splitting BF16 routed experts across pairs of GCDs.

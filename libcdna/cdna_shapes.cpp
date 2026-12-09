@@ -35,6 +35,23 @@ inline int64_t cdna_scale_groups(int64_t n, int64_t group)
 extern "C" {
 
 #ifdef RAD_CDNA2
+int cdna_shape_gdn_input_ab(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);
+    const int64_t ab_n = pi(p, n_p, "ab_n", 0);
+    if (m < 1 || m > 4 || n < 512 || ab_n < 5 || ab_n >= 512 || k <= 0 || k % 8 != 0 ||
+        dt_act(p, n_p, "dtype") != RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {
+        opd(RAD_BF16, m, k),
+        opd(RAD_BF16, n, k),
+        opd(RAD_BF16, ab_n, k),
+        opd(RAD_BF16, m, n),
+        opd(RAD_BF16, m, ab_n),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
 int cdna_shape_moe_gemm_silu(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int64_t M = pi(p, n_p, "M", 0), N = pi(p, n_p, "N", 0), K = pi(p, n_p, "K", 0);

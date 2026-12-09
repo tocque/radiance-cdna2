@@ -20,9 +20,14 @@ enum class Cdna2Variant : unsigned {
     MoeSilu     = 1u << 12,
     HcScalarLocalFlag = 1u << 16,
     GdnFusedB1        = 1u << 17,
+    HcDownInject      = 1u << 18,
+    GdnPerHead        = 1u << 19,
+    LmHeadB1          = 1u << 20,
+    GdnInputAb        = 1u << 21,
 };
 
-inline bool cdna2_variant_enabled(Cdna2Variant variant)
+// Keep the configured mask private when the process loads more than one plugin build.
+[[gnu::visibility("hidden")]] inline bool cdna2_variant_enabled(Cdna2Variant variant)
 {
     constexpr unsigned defaults = static_cast<unsigned>(Cdna2Variant::HcAr) |
                                   static_cast<unsigned>(Cdna2Variant::GatherAr) |
@@ -33,7 +38,11 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
                                   static_cast<unsigned>(Cdna2Variant::Router) |
                                   static_cast<unsigned>(Cdna2Variant::HcPeerWait) |
                                   static_cast<unsigned>(Cdna2Variant::HcScalarLocalFlag) |
-                                  static_cast<unsigned>(Cdna2Variant::GdnFusedB1);
+                                  static_cast<unsigned>(Cdna2Variant::GdnFusedB1) |
+                                  static_cast<unsigned>(Cdna2Variant::HcDownInject) |
+                                  static_cast<unsigned>(Cdna2Variant::GdnPerHead) |
+                                  static_cast<unsigned>(Cdna2Variant::LmHeadB1) |
+                                  static_cast<unsigned>(Cdna2Variant::GdnInputAb);
     static const unsigned enabled = [] {
         const auto* env = std::getenv("RADIANCE_CDNA2_VARIANTS");
         if (!env || !*env) return defaults;
@@ -56,6 +65,10 @@ inline bool cdna2_variant_enabled(Cdna2Variant variant)
             { "moe-silu", Cdna2Variant::MoeSilu },
             { "hc-scalar-local-flags", Cdna2Variant::HcScalarLocalFlag },
             { "gdn-fused-b1", Cdna2Variant::GdnFusedB1 },
+            { "hc-down-inject", Cdna2Variant::HcDownInject },
+            { "gdn-per-head", Cdna2Variant::GdnPerHead },
+            { "lm-head-b1", Cdna2Variant::LmHeadB1 },
+            { "gdn-input-ab", Cdna2Variant::GdnInputAb },
         };
         unsigned selected = 0;
         while (!list.empty()) {

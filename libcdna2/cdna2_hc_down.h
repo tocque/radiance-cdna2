@@ -18,15 +18,12 @@ __device__ __forceinline__ uint16_t cdna2_hc_down_epilogue(float sum)
 
 /* One Wave64 per output channel. Load a group of terms before starting its
  * dependent FMAs, keeping each lane's K sequence and the final reduction. */
-__global__ void __launch_bounds__(kWave)
-cdna2_hc_down_m1_kernel(const uint16_t* __restrict__ norms,
-                       const uint16_t* __restrict__ down,
-                       uint16_t* __restrict__ output, int64_t weight_ld)
+__device__ __forceinline__ float cdna2_hc_down_m1_sum(
+    const uint16_t* __restrict__ norms, const uint16_t* __restrict__ weights, int lane)
 {
     constexpr int kTerms = 32;
-    const int lane = threadIdx.x, out = blockIdx.x;
     const auto* activation = norms + lane;
-    const auto* weights = down + out * weight_ld + lane;
+    weights += lane;
     float acc = 0.0f;
 #pragma nounroll
     for (int k = 0; k < kHcDownInput; k += kTerms * kWave) {
@@ -40,19 +37,26 @@ cdna2_hc_down_m1_kernel(const uint16_t* __restrict__ norms,
         for (int j = 0; j < kTerms; ++j)
             acc = __fmaf_rn(a[j], w[j], acc);
     }
-    const float sum = wave_sum(acc);
+    return wave_sum(acc);
+}
+
+__global__ void __launch_bounds__(kWave)
+cdna2_hc_down_m1_kernel(const uint16_t* __restrict__ norms,
+                       const uint16_t* __restrict__ down,
+                       uint16_t* __restrict__ output, int64_t weight_ld)
+{
+    const int lane = threadIdx.x, out = blockIdx.x;
+    const float sum = cdna2_hc_down_m1_sum(norms, down + out * weight_ld, lane);
     if (lane == 0) output[out] = cdna2_hc_down_epilogue(sum);
 }
 
 /* One workgroup per output channel, reusing each weight across input rows. */
 template <int Rows>
-__global__ void __launch_bounds__(kWave)
-cdna2_hc_down_scalar_kernel(const uint16_t* __restrict__ norms,
-                            const uint16_t* __restrict__ down,
-                            uint16_t* __restrict__ output, int64_t weight_ld)
+__device__ __forceinline__ void cdna2_hc_down_scalar(
+    const uint16_t* __restrict__ norms, const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ output, int out)
 {
-    const int lane = threadIdx.x, out = blockIdx.x;
-    const uint16_t* weight = down + out * weight_ld;
+    const int lane = threadIdx.x;
     float acc[Rows]{};
 #pragma unroll 4
     for (int k = lane; k < kHcDownInput; k += kWave) {
@@ -68,6 +72,16 @@ cdna2_hc_down_scalar_kernel(const uint16_t* __restrict__ norms,
     }
 }
 
+template <int Rows>
+__global__ void __launch_bounds__(kWave)
+cdna2_hc_down_scalar_kernel(const uint16_t* __restrict__ norms,
+                            const uint16_t* __restrict__ down,
+                            uint16_t* __restrict__ output, int64_t weight_ld)
+{
+    const int out = blockIdx.x;
+    cdna2_hc_down_scalar<Rows>(norms, down + out * weight_ld, output, out);
+}
+
 using HcDownPair = float [[clang::ext_vector_type(2)]];
 
 __device__ __forceinline__ HcDownPair cdna2_hc_down_unpack_pair(const uint16_t* p)
@@ -81,17 +95,14 @@ __device__ __forceinline__ HcDownPair cdna2_hc_down_unpack_pair(const uint16_t* 
  * The original xor32..2 reduces each parity independently. Half-wave xor16..1
  * performs those same additions, then the even+odd sum reproduces xor1. */
 template <int Rows>
-__global__ void __launch_bounds__(kWave)
-cdna2_hc_down_packed_kernel(const uint16_t* __restrict__ norms,
-                            const uint16_t* __restrict__ down,
-                            uint16_t* __restrict__ output, int64_t weight_ld)
+__device__ __forceinline__ void cdna2_hc_down_packed(
+    const uint16_t* __restrict__ norms, const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ output, int out)
 {
     static_assert(Rows == 2 || Rows == 4, "each half wave needs the same number of rows");
     constexpr int half = kWave / 2;
     constexpr int dots = Rows / 2;
     const int lane = threadIdx.x % half, first_row = threadIdx.x / half;
-    const int out = blockIdx.x;
-    const uint16_t* weight = down + out * weight_ld;
     HcDownPair acc[dots]{};
 #pragma unroll 4
     for (int k = 2 * lane; k < kHcDownInput; k += kWave) {
@@ -111,6 +122,16 @@ cdna2_hc_down_packed_kernel(const uint16_t* __restrict__ norms,
         if (lane == 0)
             output[row * kHcDownOutput + out] = cdna2_hc_down_epilogue(even + odd);
     }
+}
+
+template <int Rows>
+__global__ void __launch_bounds__(kWave)
+cdna2_hc_down_packed_kernel(const uint16_t* __restrict__ norms,
+                            const uint16_t* __restrict__ down,
+                            uint16_t* __restrict__ output, int64_t weight_ld)
+{
+    const int out = blockIdx.x;
+    cdna2_hc_down_packed<Rows>(norms, down + out * weight_ld, output, out);
 }
 
 /* Rows 1–4, BF16 norms [rows, 8192] and weights [256, 8192]. Both inputs

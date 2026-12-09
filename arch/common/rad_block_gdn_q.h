@@ -63,6 +63,8 @@ struct GdnQ {
          * take 6, 5 and 5 (18, 15, 15 of 48 V heads), with no padding. */
         int64_t k_first = -1, v_first = -1;
         int64_t n_head_k_all = 0, n_head_v_all = 0;
+        /* Let a backend combine the separate plain BF16 input and a|b GEMMs. */
+        bool    fuse_input_ab = false;
         bool    uneven() const { return k_first >= 0; }
 
         int64_t k_dim()    const { return n_head_k * head_k; }
@@ -126,6 +128,8 @@ struct GdnQ {
     QuantAct   q_o{};
 
     rad_op op_ab = 0;
+    rad_op op_input_ab = 0;
+    int64_t input_ab_rows = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
     /* `gdn_conv_recurrent_update`, if it resolves: the pair above in one launch, with the
@@ -172,6 +176,7 @@ struct GdnQ {
      * trailing add, which would read the delta before the reduction. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               ArPieces* pieces = nullptr) const;
+    bool issue_input_ab(RadCtx* c, int64_t r0, int64_t rows) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
@@ -398,6 +403,17 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
+    if (cfg.fuse_input_ab && !ab_lane && in.w_dtype == RAD_BF16 && g.act_dtype == RAD_BF16 &&
+        rad_op_declared(b, "gdn_input_ab") &&
+        !rad_lora_source_targeted(b, s.in_qkv) && !rad_lora_source_targeted(b, s.in_z) &&
+        !rad_lora_source_targeted(b, s.in_a) && !rad_lora_source_targeted(b, s.in_b)) {
+        input_ab_rows = std::min<int64_t>(g.max_tok, 4);
+        op_input_ab = rw(b, RAD_OP_OPT(b, "gdn_input_ab",
+                             RAD_PARAMS(RAD_RANGE("M", 1, input_ab_rows), RAD_INT("N", in.N),
+                                        RAD_INT("K", in.K), RAD_INT("ab_n", ab_dim),
+                                        RAD_STR("dtype", "bf16")),
+                             RAD_WEIGHTS(in.w, w_ab)), {w.h.x}, {w.in.x, w.ab});
+    }
     if (ab_lane) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.ab));
@@ -536,6 +552,14 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
+inline bool GdnQ::issue_input_ab(RadCtx* c, int64_t r0, int64_t rows) const {
+    if (!op_input_ab || rows > input_ab_rows) return false;
+    RAD_ISSUE_N(c, op_input_ab, rows, brow_slice(w.h.x, r0, rows, in.K), RAD_W(in.w),
+                RAD_W(w_ab), brow_slice(w.in.x, r0, rows, in.N),
+                brow_slice(w.ab, r0, rows, cfg.ab_dim()));
+    return true;
+}
+
 inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                          ArPieces* pieces) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
@@ -631,9 +655,11 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             const int64_t r0 = p * pieces->rows;
             const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
             const int32_t* cu = pieces->cu + p;
-            in.step(c, w.h, w.in.x, T, r0, n);
-            RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
-                        brow_slice(w.ab, r0, n, 2 * H));
+            if (!issue_input_ab(c, r0, n)) {
+                in.step(c, w.h, w.in.x, T, r0, n);
+                RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
+                            brow_slice(w.ab, r0, n, 2 * H));
+            }
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
@@ -669,13 +695,14 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * in-projection without the two lane joins, each of which holds a launch back until the host
      * has seen the other lane finish (Qwen3.8-27B on two cards: the projection started 55 us late
      * and the update behind it another 20 to 40 us). */
-    if (ab_lane && !rad_chain_on() && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK &&
+    const bool input_ab_done = issue_input_ab(c, 0, T);
+    if (!input_ab_done && ab_lane && !rad_chain_on() && T <= 64 && rad_lane_join(c, 0, 1) == RAD_OK &&
         rad_lane(c, 1) == RAD_OK) {
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
         rad_lane(c, 0);
         in.step(c, w.h, w.in.x, T);
         rad_lane_join(c, 1, 0);
-    } else {
+    } else if (!input_ab_done) {
         /* Under chained launches lane 1 is otherwise never joined in a step. With it unjoined, the
          * queued prefill steps after ran ~7% slower at 8k on qwen3.5-35B-A3B (one RX 7900 XTX). One
          * empty join per step, in the first GDN layer, restores them; the mechanism is not

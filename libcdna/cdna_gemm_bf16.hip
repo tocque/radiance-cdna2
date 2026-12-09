@@ -132,47 +132,110 @@ __device__ __forceinline__ float h2f_hi(uint32_t w, int f16)
     return f16 ? (float)__builtin_bit_cast(_Float16, (uint16_t)(w >> 16)) : __uint_as_float(w & 0xffff0000u);
 }
 
-template <int MT, int F16>
-__global__ void __launch_bounds__(256)
-gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
-                     uint16_t* __restrict__ y, int M, int N, int K, long long a_ld, long long y_ld)
+template <int MT, int F16, int Threads>
+__device__ __forceinline__ void gemm_rowsplit_body(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+    uint16_t* __restrict__ y, int M, int n, int K, long long a_ld, long long y_ld,
+    float (&red)[4][MT])
 {
-    __shared__ float red[4][MT];
-    const int tid = (int)threadIdx.x, n = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
     const uint16_t* brow = b + (long long)n * K;
-    float acc[MT];
+    // The 128-thread form computes both original wave groups with the same stride and sums.
 #pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
-    for (int k = tid * 8; k < K; k += 256 * 8) {
-        const uint4 wv = *(const uint4*)(brow + k);
-        const uint32_t w[4] = { wv.x, wv.y, wv.z, wv.w };
-        float wf[8];
+    for (int wave_group = 0; wave_group < 256; wave_group += Threads) {
+        const int logical_tid = wave_group + tid;
+        float acc[MT]{};
+        for (int k = logical_tid * 8; k < K; k += 256 * 8) {
+            const uint4 wv = *(const uint4*)(brow + k);
+            const uint32_t w[4] = { wv.x, wv.y, wv.z, wv.w };
+            float wf[8];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { wf[2 * i] = h2f_lo(w[i], F16); wf[2 * i + 1] = h2f_hi(w[i], F16); }
+            for (int i = 0; i < 4; ++i) {
+                wf[2 * i] = h2f_lo(w[i], F16);
+                wf[2 * i + 1] = h2f_hi(w[i], F16);
+            }
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                const uint4 av = *(const uint4*)(a + (long long)m * a_ld + k);
-                const uint32_t x[4] = { av.x, av.y, av.z, av.w };
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const uint4 av = *(const uint4*)(a + (long long)m * a_ld + k);
+                    const uint32_t x[4] = { av.x, av.y, av.z, av.w };
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    acc[m] = fmaf(h2f_lo(x[i], F16), wf[2 * i], acc[m]);
-                    acc[m] = fmaf(h2f_hi(x[i], F16), wf[2 * i + 1], acc[m]);
+                    for (int i = 0; i < 4; ++i) {
+                        acc[m] = fmaf(h2f_lo(x[i], F16), wf[2 * i], acc[m]);
+                        acc[m] = fmaf(h2f_hi(x[i], F16), wf[2 * i + 1], acc[m]);
+                    }
                 }
             }
         }
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = cdna_xor_sum<64>(acc[m]);
+        if (tid % kWave == 0) {
+#pragma unroll
+            for (int m = 0; m < MT; ++m) red[logical_tid / kWave][m] = acc[m];
+        }
     }
-#pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = cdna_xor_sum<64>(acc[m]);
-    if ((tid & 63) == 0)
-#pragma unroll
-        for (int m = 0; m < MT; ++m) red[tid >> 6][m] = acc[m];
     __syncthreads();
     if (tid < MT && tid < M) {
         const float v = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
         y[(long long)tid * y_ld + n] = F16 ? f32_to_f16(v) : f32_to_bf16(v);
     }
 }
+
+template <int MT, int F16>
+__global__ void __launch_bounds__(256)
+gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                     uint16_t* __restrict__ y, int M, int N, int K, long long a_ld, long long y_ld)
+{
+    __shared__ float red[4][MT];
+    gemm_rowsplit_body<MT, F16, 256>(a, b, y, M, blockIdx.x, K, a_ld, y_ld, red);
+}
+
+#if defined(RAD_CDNA2)
+constexpr int kGdnInputAbThreads = 128;
+
+template <int Lanes, int MT, bool NT>
+__global__ void __launch_bounds__(kGdnInputAbThreads)
+gdn_input_ab_kernel(const uint16_t* __restrict__ a,
+                    const uint16_t* __restrict__ w, const uint16_t* __restrict__ w_ab,
+                    uint16_t* __restrict__ y, uint16_t* __restrict__ y_ab,
+                    int m, int n, int ab_n, int k, int64_t lda, int64_t ldy, int64_t ldy_ab)
+{
+    const int block = blockIdx.x;
+    // Submit the few a/b tiles first so they can run alongside the larger input projection.
+    if (block < ab_n) {
+        __shared__ float red[4][MT];
+        gemm_rowsplit_body<MT, 0, kGdnInputAbThreads>(a, w_ab, y_ab, m, block, k, lda, ldy_ab, red);
+    } else {
+        cdna2_gemv_bf16_body<Lanes, MT, false, NT>(a, w, y, m, n, k, lda, ldy, block - ab_n);
+    }
+}
+
+void launch_gdn_input_ab(const uint16_t* a, const uint16_t* w, const uint16_t* w_ab,
+                         uint16_t* y, uint16_t* y_ab, int m, int n, int ab_n, int k,
+                         int64_t lda, int64_t ldy, int64_t ldy_ab, bool nt, hipStream_t stream)
+{
+    const auto launch = [&](auto lanes, auto rows, auto non_temporal) {
+        constexpr int Lanes = decltype(lanes)::value;
+        constexpr int MT = decltype(rows)::value;
+        constexpr bool NT = decltype(non_temporal)::value;
+        constexpr int cols_per_block = kGdnInputAbThreads / Lanes;
+        CDNA_KLAUNCH(CDNA_KNAME((gdn_input_ab_kernel<Lanes, MT, NT>)),
+                     dim3(ab_n + (n + cols_per_block - 1) / cols_per_block), dim3(kGdnInputAbThreads),
+                     stream, a, w, w_ab, y, y_ab, m, n, ab_n, k, lda, ldy, ldy_ab);
+    };
+    const auto dispatch = [&](auto lanes, auto rows) {
+        if (nt) launch(lanes, rows, std::true_type{});
+        else launch(lanes, rows, std::false_type{});
+    };
+    const auto launch_rows = [&](auto lanes) {
+        if (m == 1) dispatch(lanes, std::integral_constant<int, 1>{});
+        else if (m == 2) dispatch(lanes, std::integral_constant<int, 2>{});
+        else dispatch(lanes, std::integral_constant<int, 4>{});
+    };
+    if (cdna2_variant_enabled(Cdna2Variant::Gemm)) launch_rows(std::integral_constant<int, 16>{});
+    else launch_rows(std::integral_constant<int, 32>{});
+}
+#endif
 
 /* ---- gemm_nt_bias: 64x64 tiled BF16 GEMM with bias + act + res epilogue --- */
 __device__ __forceinline__ float nb_act_eval(int act, float t)
@@ -575,6 +638,54 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
 #undef LAUNCH_M16
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
+
+#if defined(RAD_CDNA2)
+extern "C" int cdna_rad_gdn_input_ab_bf16(const RadArgs* a, RadStream stream)
+{
+    const RadTensor* A = cdna_opt(a, 0);
+    const RadTensor* W = cdna_opt(a, 1);
+    const RadTensor* Wab = cdna_opt(a, 2);
+    const RadTensor* Y = cdna_opt(a, 3);
+    const RadTensor* Yab = cdna_opt(a, 4);
+    if (!cdna_p(A) || !cdna_p(W) || !cdna_p(Wab) || !cdna_p(Y) || !cdna_p(Yab))
+        return CDNA_NO(RAD_E_INVAL);
+    if (A->dtype != RAD_BF16 || W->dtype != RAD_BF16 || Wab->dtype != RAD_BF16 ||
+        Y->dtype != RAD_BF16 || Yab->dtype != RAD_BF16)
+        return CDNA_NO(RAD_E_DTYPE);
+
+    const long long n = cdna_geti_or(a, "N", 0);
+    const long long ab_n = cdna_geti_or(a, "ab_n", 0);
+    const long long k = cdna_geti_or(a, "K", 0);
+    if (n < 512 || n > INT32_MAX - 16 || ab_n < 5 || ab_n >= 512 ||
+        k <= 0 || k > INT32_MAX - 2048 || k % 8 != 0 ||
+        cdna_numel(W) < n * k || cdna_numel(Wab) < ab_n * k)
+        return CDNA_NO(RAD_E_SHAPE);
+    long long m = 0, ma = 0, mab = 0;
+    const long long lda = cdna_rows_pitch(A, k, &ma);
+    const long long ldy = cdna_rows_pitch(Y, n, &m);
+    const long long ldy_ab = cdna_rows_pitch(Yab, ab_n, &mab);
+    if (lda < k || lda % 8 != 0 || ldy < n || ldy_ab < ab_n ||
+        !cdna_contig(W) || !cdna_contig(Wab))
+        return CDNA_NO(RAD_E_STRIDE);
+    if (m < 1 || m > 4 || ma < m || mab != m) return CDNA_NO(RAD_E_SHAPE);
+    if (!cdna_aligned(cdna_p(A), 16) || !cdna_aligned(cdna_p(W), 16) ||
+        !cdna_aligned(cdna_p(Wab), 16) || !cdna_aligned(cdna_p(Y), 2) ||
+        !cdna_aligned(cdna_p(Yab), 2))
+        return CDNA_NO(RAD_E_ALIGN);
+
+    const auto* input = static_cast<const uint16_t*>(cdna_p(A));
+    const auto* weight = static_cast<const uint16_t*>(cdna_p(W));
+    const auto* weight_ab = static_cast<const uint16_t*>(cdna_p(Wab));
+    auto* y = static_cast<uint16_t*>(cdna_p(Y));
+    auto* y_ab = static_cast<uint16_t*>(cdna_p(Yab));
+    CdnaGemmCfg cfg;
+    cdna_cfg_gemm(a, &cfg);
+    const auto s = (hipStream_t)(uintptr_t)stream;
+    launch_gdn_input_ab(input, weight, weight_ab, y, y_ab, m, n, ab_n, k,
+                        lda, ldy, ldy_ab, cfg.nt != 0, s);
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+#endif
 
 extern "C" int cdna_rad_gemm_nt_bias(const RadArgs* a, RadStream stream)
 {
