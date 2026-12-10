@@ -65,6 +65,7 @@ struct GdnQ {
         int64_t n_head_k_all = 0, n_head_v_all = 0;
         /* Let a backend combine the separate plain BF16 input and a|b GEMMs. */
         bool    fuse_input_ab = false;
+        PackedBf16Rows packed_out = PackedBf16Rows::Off;
         int64_t fused_prefetch_bytes = 0, fused_prefetch_blocks = 8;
         bool    uneven() const { return k_first >= 0; }
 
@@ -157,6 +158,7 @@ struct GdnQ {
      * architecture measured another workgroup count for them (decl_prefetch's `blocks`); 0 where
      * every step takes op_pf_out. */
     rad_op  op_pf_out_v = 0;
+    rad_op  op_pf_out_packed = 0;
     int64_t pf_out_v_rows = 0;
     bool    pf_out_lane1 = false;
     rad_op op_ar = 0, op_add = 0;
@@ -480,19 +482,24 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
          * otherwise), where this rank's value heads pair up. */
         const bool cr_wide = w.o.q8_rot && w.o.g8 == RAD_I8_GROUP_WIDE && cfg.n_head_v % 2 == 0;
         cr_codes = w.o.cq() && (!w.o.q8_rot || w.o.g8 == RAD_SCALE_GROUP || cr_wide);
+        const bool had = w.o.q8_rot && cr_codes;
+        // q_len bounds one sequence. A provider that stages q/k/v needs room for all
+        // decode rows in the batch, including the decode prefix of a mixed step.
+        const int64_t max_batch_tokens = g.max_seqs > 0 && g.max_seqs <= g.max_tok / hi
+                                         ? g.max_seqs * hi : g.max_tok;
         const RadParam cp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
                                 RAD_INT("head_v", cfg.head_v),
                                 RAD_INT("conv_width", cfg.conv_width),
                                 RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
                                 RAD_F64("eps", g.eps), RAD_STR("act", cfg.act),
                                 RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
-                                RAD_INT("group", RAD_I8_GROUP_WIDE) };
+                                had ? RAD_INT("group", RAD_I8_GROUP_WIDE)
+                                    : RAD_INT("max_batch_tokens", max_batch_tokens) };
         const rad_weight cw[] = { w_conv, w_a_log, w_dt_bias, w_out_norm };
-        const char* cr_name = w.o.q8_rot && cr_codes ? "gdn_conv_recurrent_update_had"
-                                                     : "gdn_conv_recurrent_update";
+        const char* cr_name = had ? "gdn_conv_recurrent_update_had" : "gdn_conv_recurrent_update";
         if (rad_op_declared(b, cr_name))
             op_cr = rw(b, rad_decl_op(b, cr_name,
-                                      cp, (int)(sizeof cp / sizeof *cp) - (cr_wide && cr_codes ? 0 : 1),
+                                      cp, (int)(sizeof cp / sizeof *cp) - (had && !cr_wide ? 1 : 0),
                                       cw, 4),
                        {w.in.x, w.ab}, {w.o.x});
         if (op_cr && cr_codes) {
@@ -534,6 +541,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
      * taken only when a runtime adapter targets this source (see the gated attn block). */
     out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
+    out.packed = {cfg.packed_out, 4, 2, true, false};
     RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                              RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
@@ -549,7 +557,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                           RAD_STR("state_form", "per_candidate"),
                                           RAD_INT("bytes", cfg.fused_prefetch_bytes),
                                           RAD_INT("blocks", cfg.fused_prefetch_blocks)),
-                               RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm, out.w)),
+                               RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm, out.weight_for(1))),
                             {w.in.x, w.ab}, {w.o.x});
     }
 
@@ -764,14 +772,18 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * beside it: in front of the update on lane 0 where launches chain (the read's chained form
      * holds nothing behind it), else on the second lane behind a join from lane 0 (as
      * prefetch_beside). */
-    if (!use_cr_prefetch && op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
-        const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
-        if (prefetch_lane0() && !pf_out_lane1) {
-            RAD_ISSUE(c, pf, RAD_W(out.w));
-        } else {
-            if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
-                RAD_ISSUE(c, pf, RAD_W(out.w));
-            rad_lane(c, 0);
+    if (!use_cr_prefetch && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
+        const rad_op pf = out.uses_packed(T) ? op_pf_out_packed :
+                         op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
+        if (pf) {
+            const rad_weight pf_weight = out.weight_for(T);
+            if (prefetch_lane0() && !pf_out_lane1) {
+                RAD_ISSUE(c, pf, RAD_W(pf_weight));
+            } else {
+                if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
+                    RAD_ISSUE(c, pf, RAD_W(pf_weight));
+                rad_lane(c, 0);
+            }
         }
     }
     /* A tree step (rad_drafter_tree): the decode rows' verify blocks are trees. */
@@ -800,7 +812,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     bcol(w.in.x, conv_dim, v_dim, DT), RAD_W(w_out_norm), brows(w.o.x, DT),
                     cr_codes ? brows(w.o.cq(), DT) : RAD_NONE,
                     cr_codes ? brows(w.o.cs(), DT) : RAD_NONE,
-                    use_cr_prefetch ? RAD_W(out.w) : RAD_NONE,
+                    use_cr_prefetch ? RAD_W(out.weight_for(T)) : RAD_NONE,
         };
         const int arg_count = (int)(sizeof args / sizeof *args) - (use_cr_prefetch ? 0 : 1);
         rad_issue(c, use_cr_prefetch ? op_cr_prefetch : op_cr, args, arg_count, qd);

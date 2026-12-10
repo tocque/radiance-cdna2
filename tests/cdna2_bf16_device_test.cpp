@@ -133,6 +133,60 @@ void dense(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k,
     for (size_t i = (size_t)m * ldy; i < got.size(); ++i) CHECK(got[i] == sentinel);
 }
 
+template <typename T = uint16_t>
+void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, int split,
+                  int chains, bool nt, bool banked)
+{
+    constexpr bool logits = std::is_same_v<T, float>;
+    constexpr T sentinel = logits ? static_cast<T>(kF32Sentinel) : static_cast<T>(kBf16Sentinel);
+    const char* name = logits ? "logits_gemm_bf16_packed" : "gemm_nt_bf16_packed";
+    const auto* row = plugin.row(name);
+    CHECK(row && row->layout && row->relayout && row->unrelayout);
+
+    auto weight = input((size_t)n * k, 8877, 0x1p-17f);
+    const RadEncoding enc = rad_enc_plain(RAD_BF16);
+    const RadTensor plane = tens(weight.data(), RAD_BF16, { n, k });
+    const int sel = 0;
+    const RadParam shape[] = { RAD_INT("N", n), RAD_INT("K", k) };
+    RadLayout layout{};
+    CHECK(row->layout(shape, 2, 1, &enc, &sel, &plane, 1, &layout) == RAD_OK);
+    CHECK(layout.dtype == RAD_BF16 && layout.rank == 2);
+    CHECK(layout.shape[0] == n && layout.shape[1] == k);
+    CHECK(layout.bytes == (int64_t)(weight.size() * sizeof(uint16_t)));
+    std::vector<uint16_t> packed(weight.size()), roundtrip(weight.size(), kBf16Sentinel);
+    CHECK(row->relayout(shape, 2, 1, &enc, &sel, &plane, 1, packed.data(), layout.bytes) == RAD_OK);
+    const RadTensor canonical = tens(roundtrip.data(), RAD_BF16, { n, k });
+    CHECK(row->unrelayout(shape, 2, 1, &enc, &sel, packed.data(), layout.bytes,
+                         &canonical, 1) == RAD_OK);
+    CHECK(roundtrip == weight);
+
+    const int lda = k + 8, ldy = n + 5;
+    const Device<uint16_t> dw(packed);
+    for (int m : { 1, 2, 3, 4, 5, 8, 16 }) {
+        const auto a = input((size_t)m * lda, 8411, 0x1p17f);
+        const Device<uint16_t> da(a);
+        const Device<T> dy(std::vector<T>((size_t)m * ldy + 16, sentinel));
+        run(plugin, name, { tens(da.p, RAD_BF16, { m, k }, { lda, 1 }),
+                            tens(dw.p, RAD_BF16, { n, k }),
+                            tens(dy.p, logits ? RAD_F32 : RAD_BF16, { m, n }, { ldy, 1 }) },
+            { RAD_INT("M", m), RAD_INT("N", n), RAD_INT("K", k), RAD_INT("mfma_split", split),
+              RAD_INT("mfma_chains", chains), RAD_INT("nt", nt), RAD_INT("mfma_banked", banked) },
+            stream, true);
+        const auto got = dy.get();
+        for (int i = 0; i < m; ++i) {
+            for (int j = 0; j < n; ++j) {
+                double norm = 0.0;
+                const double want = dot(a.data() + (size_t)i * lda, weight.data() + (size_t)j * k, k, &norm);
+                const auto value = got[(size_t)i * ldy + j];
+                if constexpr (logits) CHECK(std::fabs(value - want) <= 5e-6 * norm + 1e-6);
+                else close_bf16(value, want);
+            }
+            for (int j = n; j < ldy; ++j) CHECK(got[(size_t)i * ldy + j] == sentinel);
+        }
+        for (size_t i = (size_t)m * ldy; i < got.size(); ++i) CHECK(got[i] == sentinel);
+    }
+}
+
 struct Routing {
     std::vector<int32_t> sorted, offsets;
     explicit Routing(const std::vector<int32_t>& ids, int experts)
@@ -499,6 +553,8 @@ int main(int argc, char** argv)
     for (int m : { 1, 2, 4, 5, 8, 15, 16, 17 }) dense<uint16_t>(plugin, stream, m, 513, 72, true);
     dense<uint16_t>(plugin, stream, 1, 32, 2048);
     dense<uint16_t>(plugin, stream, 4, 16, 2048);
+    dense<uint16_t>(plugin, stream, 1, 512, 2048);
+    dense<uint16_t>(plugin, stream, 1, 640, 2048);
     dense<uint16_t>(plugin, stream, 2, 512, 2048);
     dense<uint16_t>(plugin, stream, 4, 256, 2048);
     dense<uint16_t>(plugin, stream, 1, 2048, 256);
@@ -506,6 +562,11 @@ int main(int argc, char** argv)
     dense<float>(plugin, stream, 1, 124160, 2048);
     dense<float>(plugin, stream, 1, 62080, 2048);
     dense<float>(plugin, stream, 4, 513, 96, true);
+    packed_dense(plugin, stream, 640, 2048, 4, 2, true, true);
+    packed_dense(plugin, stream, 2048, 1024, 4, 2, true, false);
+    packed_dense(plugin, stream, 2048, 128, 4, 1, false, false);
+    packed_dense(plugin, stream, 2048, 256, 2, 1, false, true);
+    packed_dense<float>(plugin, stream, 640, 2048, 4, 2, true, true);
 
     experts(plugin, stream, 1, 1024, 2048, 128, true, false, 3);
     experts(plugin, stream, 4, 2048, 512, 64, true, true, 8);

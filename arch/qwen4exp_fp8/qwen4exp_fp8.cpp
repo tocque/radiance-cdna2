@@ -299,9 +299,11 @@ struct Model {
 
     std::vector<Layer> layers;
 
-    rad_weight w_tok = 0, w_lm_head = 0;
+    rad_weight w_tok = 0, w_lm_head = 0, w_lm_head_packed = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
-    rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
+    rad_op op_gather_h = 0, op_gather = 0, op_logits = 0, op_logits_packed = 0;
+    static constexpr int64_t kPackedLogitsMaxRows = 16;
+    int64_t packed_logits_min_rows = 2;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -611,6 +613,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            /*attn_world_ok=*/true));
     Geom& g = m.g;
 
+    PackedBf16Rows packed_projections = PackedBf16Rows::Off;
+    if (rad_op_declared(b, "cdna2_weight_prefetch") && rad_op_declared(b, "gemm_nt_bf16_packed")) {
+        const char* setting = std::getenv("RADIANCE_CDNA2_PACKED_MFMA");
+        if (!setting || std::strcmp(setting, "1") == 0)
+            packed_projections = PackedBf16Rows::Batch;
+        else if (std::strcmp(setting, "all") == 0)
+            packed_projections = PackedBf16Rows::All;
+        else if (std::strcmp(setting, "0") != 0) {
+            fprintf(stderr, "radiance: RADIANCE_CDNA2_PACKED_MFMA accepts 0, 1 or all\n");
+            return RAD_E_INVAL;
+        }
+    }
+
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` (`Qwen3NextRMSNorm.forward` is
      * `_norm(x.float()) * (1.0 + weight.float())`, weight initialised to zeros); the delta net's
      * gated output norm is plain `weight * x` (initialised to ones). Taken from the reference.
@@ -673,6 +688,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         GdnQ::Config& gc = m.gcfg;
         gc.fuse_input_ab = true;
+        gc.packed_out = packed_projections;
         if (!ctx->weight_prefetch_off && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
             const auto positive_env = [](const char* name, int64_t fallback) {
                 const char* value = std::getenv(name);
@@ -748,6 +764,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * rank's width, by whole fp8 blocks and parity (see the file header). */
     {
         MoeQ::Config& mc = m.moecfg;
+        mc.packed_shared = packed_projections;
         mc.n_expert    = meta_int2(meta, "qwen4exp.expert_count",      "num_experts", 0);
         mc.top_k       = meta_int2(meta, "qwen4exp.expert_used_count", "num_experts_per_tok", 0);
         mc.n_ff_exp    = g.n_ff;
@@ -1006,6 +1023,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t ratio  = meta_int2(meta, "qwen4exp.indexer_compress_ratio",
                                          "indexer_compress_ratio", 0);
         m.qsacfg.budget   = budget;
+        m.qsacfg.packed_proj = packed_projections;
         m.qsacfg.ratio    = ratio;
         m.qsacfg.heads    = meta_int2(meta, "qwen4exp.indexer_n_heads", "indexer_n_heads", 0);
         m.qsacfg.head_dim = meta_int2(meta, "qwen4exp.indexer_head_dim", "indexer_head_dim", 0);
@@ -1902,6 +1920,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 continue;
             }
             lay.gdn.op_pf_out   = weight_read(lay.gdn.out.w, "gdn", gdn_bytes, kGdnOutPrefetchBytes);
+            if (lay.gdn.out.op_packed && gdn_bytes > 0)
+                lay.gdn.op_pf_out_packed = weight_read(lay.gdn.out.w_packed, "gdn", gdn_bytes, 0);
             lay.gdn.pf_out_rows = kPrefetchRows;
             lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
             lay.gdn.pf_out_lane1 = gdn_bytes > 0 && cdna2_lane1;
@@ -1932,6 +1952,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         RAD_WEIGHTS(m.w_lm_head)),
                     {m.b_hout}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
+
+    const char* packed_head = std::getenv("RADIANCE_CDNA2_PACKED_LM_HEAD");
+    if (packed_head && (!std::strcmp(packed_head, "1") || !std::strcmp(packed_head, "all"))) {
+        m.packed_logits_min_rows = !std::strcmp(packed_head, "all") ? 1 : 2;
+        const int64_t hi = std::min(g.max_logit_rows, Model::kPackedLogitsMaxRows);
+        const char* source = nm.f("output.weight");
+        RadEncoding enc{};
+        if (hi >= m.packed_logits_min_rows && g.act_dtype == RAD_BF16 &&
+            g.n_embd % 32 == 0 && g.n_vocab % 16 == 0 &&
+            rad_op_declared(b, "cdna2_weight_prefetch") &&
+            rad_op_declared(b, "logits_gemm_bf16_packed") && weight_enc(b, source, &enc) &&
+            rad_enc_is(&enc, "plain") && enc.plane[0].dtype == RAD_BF16) {
+            /* Draft heads, selective logits and B1 can continue reading the canonical head. */
+            m.w_lm_head_packed = decl_view(b, nm.f("output.packed.weight"), source, "codes",
+                                          RAD_BF16, {g.n_vocab, g.n_embd},
+                                          RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+            if (!m.w_lm_head_packed) return RAD_E_INVAL;
+            if (g.world > 1)
+                RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head_packed, g.vocab_off,
+                                                  g.vocab_off + g.n_vocab));
+            m.op_logits_packed = rw(b, RAD_OP(b, "logits_gemm_bf16_packed",
+                                     RAD_PARAMS(RAD_RANGE("M", m.packed_logits_min_rows, hi),
+                                                RAD_INT("N", g.n_vocab), RAD_INT("K", g.n_embd),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_WEIGHTS(m.w_lm_head_packed)),
+                                 {m.b_hout}, {m.b_logits});
+            if (!m.op_logits_packed) return RAD_E_INVAL;
+        }
+    }
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
      *
@@ -2544,8 +2593,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+        const bool packed = m.op_logits_packed &&
+            batch->n_out >= m.packed_logits_min_rows && batch->n_out <= Model::kPackedLogitsMaxRows;
+        RAD_ISSUE_N(c, packed ? m.op_logits_packed : m.op_logits, batch->n_out,
+                    brows(m.b_hout, batch->n_out), RAD_W(packed ? m.w_lm_head_packed : m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
     }
 }

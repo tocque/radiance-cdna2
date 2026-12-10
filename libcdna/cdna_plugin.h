@@ -19,6 +19,16 @@ int cdna_rad_all_reduce(const RadArgs*, RadStream);
 int cdna_rad_all_gather(const RadArgs*, RadStream);
 int cdna_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 #ifdef RAD_CDNA2
+int cdna2_rad_gemm_packed(const RadArgs*, RadStream);
+int cdna2_rad_logits_packed(const RadArgs*, RadStream);
+int cdna2_shape_logits_packed(const RadParam*, int, int, RadOpdDesc*);
+int cdna2_layout_gemm_packed(const RadParam*, int, int, const RadEncoding*, const int*,
+                            const RadTensor*, int, RadLayout*);
+int cdna2_relayout_gemm_packed(const RadParam*, int, int, const RadEncoding*, const int*,
+                              const RadTensor*, int, void*, int64_t);
+int cdna2_unrelayout_gemm_packed(const RadParam*, int, int, const RadEncoding*, const int*,
+                                const void*, int64_t, const RadTensor*, int);
+int cdna2_tune_gemm_packed(const RadParam*, int, const RadParam*, int);
 int cdna_rad_gdn_input_ab_bf16(const RadArgs*, RadStream);
 int cdna_shape_gdn_input_ab(const RadParam*, int, int, RadOpdDesc*);
 int cdna2_rad_weight_prefetch(const RadArgs*, RadStream);

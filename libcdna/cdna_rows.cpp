@@ -102,6 +102,30 @@ static const RadConstraint cGdnConvRecurrentPrefetch[] = {
 #endif
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
 #ifdef RAD_CDNA2
+static const RadConstraint cCdna2GemmPacked[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16), C_GE("N", 16), C_DIV("N", 16),
+    C_GE("K", 32), C_DIV("K", 32),
+};
+
+// These axes override architecture hints. Their inherited value lets each projection choose
+// its measured geometry without having the registry overwrite it with a global default.
+static const int64_t kMfmaSplit[] = {0, 2, 4, 8};
+static const int64_t kMfmaChains[] = {0, 1, 2, 4};
+static const int64_t kMfmaFlag[] = {-1, 0, 1};
+static const RadTunable tCdna2GemmPacked[] = {
+    {"tune_split", kMfmaSplit, NELEM(kMfmaSplit), 0, "waves per output tile (0 = inherit)"},
+    {"tune_chains", kMfmaChains, NELEM(kMfmaChains), 0, "independent accumulators (0 = inherit)"},
+    {"tune_nt", kMfmaFlag, NELEM(kMfmaFlag), -1, "non-temporal weights (-1 = inherit)"},
+    {"tune_banked", kMfmaFlag, NELEM(kMfmaFlag), -1, "-1 = inherit, 0 = weight lookahead, 1 = alternate A and B banks"},
+};
+
+static int cdna2_gdn_prefetch_layout(const RadParam*, int, int operand, const RadEncoding*, const int*,
+                                    const RadTensor*, int, RadLayout*)
+{
+    // The recurrence interprets its ordinary inputs. Only out_w is read as bytes.
+    return operand == 18 ? RAD_LAYOUT_ANY : RAD_E_UNSUPPORTED;
+}
+
 static const RadConstraint cCdna2WeightPrefetch[] = {
     C_GE("bytes", 1), C_IN("site", "gdn attn router"),
 };
@@ -487,7 +511,7 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnConvRecurrentPrefetch), NOTUNE,
       cdna2_gdn_per_head_init, cdna2_gdn_per_head_fini,
       cdna_rad_gdn_conv_recurrent_prefetch, cdna_rad_gdn_conv_recurrent_update_scratch,
-      nullptr, nullptr, nullptr },
+      cdna2_gdn_prefetch_layout, nullptr, nullptr },
 #endif
     { "gdn_recurrent_update_k128_v128_bf16", "gdn_recurrent_update", "gdn",
       "gdn decode recurrence with the folded gated RMS norm; per_candidate and anchor state forms",
@@ -1006,6 +1030,22 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2WeightPrefetch), NOTUNE,
       nullptr, nullptr, cdna2_rad_weight_prefetch,
       nullptr, cdna2_prefetch_layout, nullptr, nullptr },
+    { "gemm_nt_bf16_packed", "gemm_nt_bf16_packed", "gemm",
+      "Weight-paired BF16 MFMA projection with K split among Wave64s",
+      "M=1..16, N divisible by 16, K divisible by 32",
+      "BF16 a, weights and y, FP32 accumulation",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2GemmPacked), tCdna2GemmPacked,
+      NELEM(tCdna2GemmPacked), cdna2_tune_gemm_packed,
+      nullptr, nullptr, cdna2_rad_gemm_packed, nullptr, cdna2_layout_gemm_packed,
+      cdna2_relayout_gemm_packed, cdna_shape_gemm_nt, cdna2_unrelayout_gemm_packed },
+    { "logits_gemm_bf16_packed", "logits_gemm_bf16_packed", "vocab",
+      "Weight-paired BF16 MFMA logits projection with K split among Wave64s",
+      "M=1..16, N divisible by 16, K divisible by 32",
+      "BF16 a and weights, FP32 output and accumulation",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2GemmPacked), tCdna2GemmPacked,
+      NELEM(tCdna2GemmPacked), cdna2_tune_gemm_packed,
+      nullptr, nullptr, cdna2_rad_logits_packed, nullptr, cdna2_layout_gemm_packed,
+      cdna2_relayout_gemm_packed, cdna2_shape_logits_packed, cdna2_unrelayout_gemm_packed },
     /* Keep the optional rows last, with the collective rows first in dependency order. */
     { "cdna2_ar_hc_write", "ar_hc_write", "norm",
       "exact all-reduce in rank order followed by the gated residual write",

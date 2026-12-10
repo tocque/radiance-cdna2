@@ -48,8 +48,8 @@ Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 `gather-ar`, `moe`, `hc-norm-split`, `hc-down`, `hc-up`, `router`, `hc-peer-wait`,
 `hc-scalar-local-flags`, `gdn-fused-b1`, `hc-down-inject`, `gdn-input-ab`,
 `gdn-per-head` and `lm-head-b1`, including the underlying `hc-ar` fusion.
-Use `baseline` for the original CDNA2 paths, or a comma-separated list to select variants
-explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
+Use `baseline` to disable these variants, or a comma-separated list to select them explicitly.
+`two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 
 | Variant | Eligible paths |
 |---|---|
@@ -72,6 +72,24 @@ explicitly. `two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
 | `gdn-per-head` | Uses one workgroup per value head on the eligible `gdn-fused-b1` path, with private counters bound to the model's execution stream |
 | `lm-head-b1` | Plain BF16 single-row vocabulary projection at width 2048. Preloads the activation, uses a fixed-width reduction and streams the weights independently of the `gemm` variant |
 | `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for Qwen4 TP2/TP4, up to four token rows. Keeps the two BF16 projection roundings and requires `moe` |
+
+### Packed BF16 projections on CDNA2
+
+GDN output, QSA and the shared expert use packed MFMA for batches of 2–16
+rows. Narrow shared gate/up starts at 9 rows, where the row-split kernel moves
+to its 16-row template. The loader prepares the extra copy from each rank's
+slice of the existing BF16 container. Other shapes use the canonical weight.
+Set `RADIANCE_CDNA2_PACKED_MFMA=0` for the row-major baseline or `all` to
+exercise the packed projection at every supported row count.
+On Qwen4-35B-A3B, the projection copies add about 0.38 GiB per GCD at TP2
+and 0.20 GiB at TP4.
+
+`RADIANCE_CDNA2_PACKED_LM_HEAD=1` also prepares the vocabulary projection
+for 2–16 output rows. It keeps a separate canonical head for single-row
+decode, draft consumers and selective logits. This adds about 0.47 GiB per
+GCD at TP2 or 0.24 GiB at TP4. `RADIANCE_CDNA2_B1_ROWSPLIT=1`
+selects the row-split projection for the B1 shared gate/up and QSA widths
+512 and 640 at K=2048.
 
 ### Experimental CDNA2 weight prefetch
 

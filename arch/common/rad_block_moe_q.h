@@ -180,6 +180,7 @@ struct MoeQ {
          * The arm runs behind the routed stages on the same queue (see pass()), filling compute
          * units a routed GEMM's tail leaves idle. */
         int64_t shared_lo = 0, shared_hi = 0;
+        PackedBf16Rows packed_shared = PackedBf16Rows::Off;
         int     norm_topk    = 1;   /* renormalise the kept routing weights to sum to one */
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
@@ -1881,6 +1882,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         sgate_concurrent = true;
         /* gate/up rows and down columns of this rank's slice (even, or Config's uneven split); the
          * gate/up row parts stay, as a property of the stacked checkpoint tensor. */
+        sh_gate_up.packed = 2 * c.n_ff_shared >= 512
+            ? PackedBf16Tuning{c.packed_shared, 8, 2, false, false}
+            : PackedBf16Tuning{c.packed_shared, 4, 2, true, false, 9};
         RAD_ARCH_TRY(sh_gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up_shexp", l),
                                         2 * c.n_ff_shared, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
                                         { shared_gate, shared_up },
@@ -1916,6 +1920,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 gq_sh.want_x ? std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8, w.sff.x }
                              : std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8 },
                 &sh_gated_rows);
+        /* One K=128 tile per wave, or two-way K split with lookahead for K=256. */
+        sh_down.packed = {c.packed_shared, c.n_ff_shared == 256 ? 2 : 4, 1, false, true};
         RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
                                      g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
                                      { shared_down },

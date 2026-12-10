@@ -27,6 +27,7 @@
 #include "rad_arch.h"
 #include "rad_ggml.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -1032,10 +1033,30 @@ struct RowParts {
 };
 
 /* ================================================================== one block-scaled linear */
+enum class PackedBf16Rows { Off = 0, All = 1, Batch = 2 };
+
+struct PackedBf16Tuning {
+    PackedBf16Rows rows = PackedBf16Rows::Off;
+    int split = 4, chains = 2;
+    bool nt = true, banked = true;
+    int batch_min_rows = 2;
+};
+
 struct LinearQ {
+    static constexpr int kPackedMaxRows = 16;
     rad_weight w = 0, ws = 0;
     rad_op     op = 0;
     int64_t    N = 0, K = 0;
+    /* Some CDNA2 linears keep a prepared copy for small batches. Larger GEMMs and other
+     * consumers keep the ordinary weight. Set the tuning before declare(). */
+    PackedBf16Tuning packed{};
+    rad_weight w_packed = 0;
+    rad_op op_packed = 0;
+    int64_t packed_first = 0, packed_last = 0;
+    bool uses_packed(int64_t rows) const {
+        return op_packed && rows >= packed_first && rows <= packed_last;
+    }
+    rad_weight weight_for(int64_t rows) const { return uses_packed(rows) ? w_packed : w; }
     /* Weight rows per scale-plane row: RAD_SCALE_GROUP for block fp8, 1 otherwise. Row spans on
      * `ws` are converted with it (declare, span_parts). */
     int64_t    ws_row_div = 1;
@@ -1159,6 +1180,7 @@ struct LinearQ {
     int  span_parts(RadBuilder* b, const int64_t* lo, const int64_t* hi, const int64_t* total,
                     int n) const {
         RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w, lo, hi, total, n));
+        if (w_packed) RAD_ARCH_TRY(rad_weight_shard_span_parts(b, w_packed, lo, hi, total, n));
         if (!ws) return RAD_OK;
         if (ws_row_div == 1) return rad_weight_shard_span_parts(b, ws, lo, hi, total, n);
         int64_t slo[RAD_MAX_ROW_PARTS], shi[RAD_MAX_ROW_PARTS], stot[RAD_MAX_ROW_PARTS];
@@ -1689,11 +1711,36 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                  : decl_w_n(b, wn, RAD_BF16, { N, K }, access, shard, grp, 0, rp.w, rp.n);
         if (!w) return RAD_E_INVAL;
         if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
+        const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
         op = rw(b, RAD_OP(b, "gemm_nt",
-                   RAD_PARAMS(RAD_RANGE("M", lo, max_rows > 0 ? max_rows : g.max_tok),
+                   RAD_PARAMS(RAD_RANGE("M", lo, hi),
                               RAD_INT("N", N), RAD_INT("K", K), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w)),
                { a.x }, { y });
+        /* This is a second loadable view of the canonical source. A zero-copy alias would
+         * force these two kernels to agree on the arrangement of the same bytes. */
+        packed_first = std::max<int64_t>(lo, packed.rows == PackedBf16Rows::Batch ? packed.batch_min_rows : 1);
+        packed_last = std::min<int64_t>(hi, kPackedMaxRows);
+        if (op && packed.rows != PackedBf16Rows::Off && packed_first <= packed_last &&
+            plain && g.act_dtype == RAD_BF16 && N % 16 == 0 && K % 32 == 0 && a_full_k == 0 &&
+            rad_op_declared(b, "cdna2_weight_prefetch") &&
+            rad_op_declared(b, "gemm_nt_bf16_packed")) {
+            for (const char* source : src)
+                if (source && rad_lora_source_targeted(b, source)) return RAD_OK;
+            w_packed = decl_view(b, nm.f("%s.packed.weight", base), wn, nullptr, RAD_BF16,
+                                 { N, K }, access, shard, grp, rp.w, rp.n);
+            if (!w_packed) return RAD_E_INVAL;
+            if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_packed, span_lo, span_hi));
+            op_packed = rw(b, RAD_OP_OPT(b, "gemm_nt_bf16_packed",
+                               RAD_PARAMS(RAD_RANGE("M", packed_first, packed_last), RAD_INT("N", N),
+                                          RAD_INT("K", K), RAD_STR("dtype", "bf16"),
+                                          RAD_INT("mfma_split", packed.split),
+                                          RAD_INT("mfma_chains", packed.chains),
+                                          RAD_INT("mfma_banked", packed.banked),
+                                          RAD_INT("nt", packed.nt)),
+                               RAD_WEIGHTS(w_packed)),
+                           { a.x }, { y });
+        }
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -2053,7 +2100,8 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return;
     }
     if (bf16 || ggml) {
-        RAD_ISSUE_N(c, op, rows, in_slice(a.x, 1), RAD_W(w), brow_slice(y, yr, rows, N));
+        RAD_ISSUE_N(c, uses_packed(rows) ? op_packed : op, rows, in_slice(a.x, 1),
+                    RAD_W(weight_for(rows)), brow_slice(y, yr, rows, N));
         return;
     }
     if (i8) {

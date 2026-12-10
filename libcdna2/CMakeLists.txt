@@ -15,7 +15,7 @@ endif()
 include(../libcdna/cdna_sources.cmake)
 rad_add_plugin(libcdna2 kernels
   SOURCES     ${CDNA_SHARED_DECLARATION}
-  HIP_SOURCES ${CDNA_SHARED_HIP} cdna2_collectives.hip
+  HIP_SOURCES ${CDNA_SHARED_HIP} cdna2_collectives.hip cdna2_packed_gemm.hip
   GPU_TARGETS ${CDNA2_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR} ${CDNA_SHARED_DIR} ${CDNA_SHARED_DIR}/../kernelcommon)
 string(REPLACE ";" " " CDNA2_BUILD_TARGET "${CDNA2_GPU_TARGETS}")

@@ -4,6 +4,8 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include <algorithm>
+
 #include "cdna_plugin.h"
 #include "cdna_args.h"
 
@@ -28,8 +30,13 @@ extern "C" int64_t cdna_rad_gdn_conv_recurrent_update_scratch(const RadArgs* a)
 {
     const RadParam* p = a ? a->p : nullptr;
     const int n_p = a ? a->n_p : 0;
-    const long long rows = rad_param_getdim(p, n_p, "q_len", 1024);
-    return (int64_t)(rows > 0 ? rows : 1024) * stage_cols(p, n_p) * 2 + 256;
+    const int64_t q_len = rad_param_getdim(p, n_p, "q_len", 1024);
+    const int64_t max_tokens = rad_param_geti(p, n_p, "max_batch_tokens", 0);
+    const int64_t rows = std::max(q_len > 0 ? q_len : int64_t(1024), max_tokens);
+    const int64_t cols = stage_cols(p, n_p);
+    constexpr int64_t elt_bytes = sizeof(uint16_t);
+    if (cols <= 0 || rows > (INT64_MAX - 256) / elt_bytes / cols) return RAD_E_SHAPE;
+    return rows * cols * elt_bytes + 256;
 }
 
 static int gdn_conv_recurrent_update(const RadArgs* a, RadStream stream, [[maybe_unused]] bool prefetch)

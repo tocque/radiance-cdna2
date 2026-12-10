@@ -35,6 +35,13 @@ inline int64_t cdna_scale_groups(int64_t n, int64_t group)
 extern "C" {
 
 #ifdef RAD_CDNA2
+int cdna2_shape_logits_packed(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int rc = cdna_shape_gemm_nt(p, n_p, operand, out);
+    if (rc == RAD_OK && operand == 2) out->dtype = RAD_F32;
+    return rc;
+}
+
 int cdna_shape_gdn_input_ab(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);

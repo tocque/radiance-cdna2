@@ -117,7 +117,7 @@ static const RadParamSpec kRadSp_74[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I
 static const RadParamSpec kRadSp_75[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("group"), RAD_SP_S("dtype"), RAD_SP_SO("act"), RAD_SP_IO("mode"), RAD_SP_FO("gate_cap"), RAD_SP_FO("up_cap") };
 static const RadParamSpec kRadSp_76[] = { RAD_SP_I("M"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_CHK("chunk"), RAD_SP_FO("scale"), RAD_SP_IO("state_fp16") };
 static const RadParamSpec kRadSp_77[] = { RAD_SP_I("M"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_CHK("chunk"), RAD_SP_I("conv_width"), RAD_SP_FO("l2_eps"), RAD_SP_FO("softplus_thr") };
-static const RadParamSpec kRadSp_78[] = { RAD_SP_I("q_len"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_I("conv_width"), RAD_SP_IO("n_head_v"), RAD_SP_FO("scale"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"), RAD_SP_FO("softplus_thr"), RAD_SP_SO("act"), RAD_SP_IO("state_fp16"), RAD_SP_SO("state_form") };
+static const RadParamSpec kRadSp_78[] = { RAD_SP_I("q_len"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_I("conv_width"), RAD_SP_IO("n_head_v"), RAD_SP_FO("scale"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"), RAD_SP_FO("softplus_thr"), RAD_SP_SO("act"), RAD_SP_IO("state_fp16"), RAD_SP_SO("state_form"), RAD_SP_IO("max_batch_tokens") };
 static const RadParamSpec kRadSp_79[] = { RAD_SP_I("q_len"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_I("conv_width"), RAD_SP_IO("n_head_v"), RAD_SP_FO("scale"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"), RAD_SP_FO("softplus_thr"), RAD_SP_SO("act"), RAD_SP_IO("state_fp16"), RAD_SP_SO("state_form"), RAD_SP_IO("group") };
 static const RadParamSpec kRadSp_80[] = { RAD_SP_I("q_len"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_I("conv_width"), RAD_SP_IO("max_query_len") };
 static const RadParamSpec kRadSp_81[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("head_dim"), RAD_SP_I("group"), RAD_SP_F("eps"), RAD_SP_S("dtype"), RAD_SP_IO("zgrp"), RAD_SP_IO("zblk") };
@@ -125,6 +125,10 @@ static const RadParamSpec kRadSp_82[] = { RAD_SP_I("M"), RAD_SP_I("channels"), R
 static const RadParamSpec kRadSp_83[] = { RAD_SP_I("M"), RAD_SP_I("head_k"), RAD_SP_CHK("chunk") };
 static const RadParamSpec kRadSp_84[] = { RAD_SP_I("q_len"), RAD_SP_I("head_k"), RAD_SP_I("head_v"), RAD_SP_IO("n_head_v"), RAD_SP_FO("scale"), RAD_SP_FO("eps"), RAD_SP_FO("l2_eps"), RAD_SP_FO("softplus_thr"), RAD_SP_SO("act"), RAD_SP_IO("state_fp16"), RAD_SP_SO("state_form") };
 static const RadParamSpec kRadSp_85[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_bf16_packed[] = {
+    RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype"), RAD_SP_IO("mfma_split"),
+    RAD_SP_IO("mfma_chains"), RAD_SP_IO("nt"), RAD_SP_IO("mfma_banked")
+};
 static const RadParamSpec kRadSp_86[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype"), RAD_SP_SO("act") };
 static const RadParamSpec kRadSp_87[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("dtype"), RAD_SP_SO("w_dtype") };
 static const RadParamSpec kRadSp_88[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_S("type"), RAD_SP_S("dtype") };
@@ -824,6 +828,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "gelu_tanh", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "the tanh approximation of gelu." },
     { "gelu_umt5", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "Wan UMT5's tanh GELU with BF16 intermediates." },
     { "gemm_nt", RAD_SCH_ARR(kRadSp_85), RAD_SCH_ARR(kRadSo_98), "y[M,N] = a[M,K] @ b[N,K]^T, f32 accumulate." },
+    { "gemm_nt_bf16_packed", RAD_SCH_ARR(kRadSp_bf16_packed), RAD_SCH_ARR(kRadSo_98), "BF16 y[M,N] = a[M,K] @ b[N,K]^T, f32 accumulate. A repeatable layout hook prepares a plain BF16 weight plane." },
     { "gemm_nt_bias", RAD_SCH_ARR(kRadSp_86), RAD_SCH_ARR(kRadSo_99), "gemm_nt with a per-column bias added in f32, rounded to y's dtype; then, optionally, `act` of that (\\\"gelu\\\" exact, \\\"gelu_tanh\\\" the tanh approximation, \\\"lrelu\\\" leaky ReLU at slope 0.2, \\\"lrelu001\\\" at torch's default 0.01, \\\"mish\\\", \\\"sigmoid\\\", \\\"none\\\"), rounded; then `res` added, rounded. Each step is what a separate tensor would hold." },
     { "gemm_nt_f32", RAD_SCH_ARR(kRadSp_87), RAD_SCH_ARR(kRadSo_98), "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
     { "gemm_nt_ggml", RAD_SCH_ARR(kRadSp_88), RAD_SCH_ARR(kRadSo_100), "y = a . w^T with w llama.cpp's own blocks of GGUF type `type` (\\\"iq1_s\\\", \\\"q6_K\\\", ...), relayouted from the type's planes at load: each row dequantised as llama.cpp does, f32 dot in index order, rounded once to dtype. A float [N, K] w is the logical form." },
@@ -899,6 +904,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "logit_rerank", RAD_SCH_ARR(kRadSp_127), RAD_SCH_ARR(kRadSo_141), "Rescore R candidate ids a row EXACTLY against the full-precision head and re-sort on those values: the second half of a coarse top-R. `idx_in` carries GLOBAL ids as row_topk reports them, `vocab_off` is this rank's first column, and an id outside its rows becomes a pad. Ties break on the LOWER id, the same rule row_topk and row_topk_merge use, so a tie inside a shard and a tie between shards resolve alike." },
     { "logit_softcap", RAD_SCH_ARR(kRadSp_128), RAD_SCH_ARR(kRadSo_2), "y = cap * tanh(x / cap); the final-logit softcap." },
     { "logits_gemm", RAD_SCH_ARR(kRadSp_129), RAD_SCH_ARR(kRadSo_142), "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T. Separate from gemm_nt because lm_head is its own access class and the sampler wants to fuse against it." },
+    { "logits_gemm_bf16_packed", RAD_SCH_ARR(kRadSp_bf16_packed), RAD_SCH_ARR(kRadSo_98), "F32 y[M,N] = a[M,K] @ b[N,K]^T over a plain BF16 vocabulary weight prepared by a layout hook." },
     { "logits_gemm_ggml", RAD_SCH_ARR(kRadSp_130), RAD_SCH_ARR(kRadSo_142), "logits_gemm with lm_head in llama.cpp's blocks of GGUF type `type`, read as gemm_nt_ggml reads its weight: logits[M, n_vocab] (f32) = x[M, n_embd] . lm_head^T." },
     { "logits_gemm_vocab", RAD_SCH_ARR(kRadSp_131), RAD_SCH_ARR(kRadSo_143), "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its codes, s<i> its scales) and ids<i> the global vocabulary id of each, whose logit it writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. The classes cover the rank's share of the vocabulary once; ascending ids within a class keep the stores together. vrow[n_vocab] is the inverse, each of the rank's ids' class width in the top four bits and its row in the class's whole tensor below, which must fall in this rank's rows (vocab_offset / n_vocab is the rank)." },
     { "loop_ctl", RAD_SCH_ARR(kRadSp_132), RAD_SCH_ARR(kRadSo_144), "Inkling 2 core controller fused: weightless rmsnorm of x and msg, down projection, gain/forget projections, tanh and gated blend (1 - tanh(fp)) * x + tanh(gp) * msg." },

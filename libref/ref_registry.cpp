@@ -208,6 +208,18 @@ extern "C" int ref_ggml_unrelayout(const RadParam*, int, int, const RadEncoding*
       nullptr, ref_ggml_layout, ref_ggml_relayout, fn##_shape, ref_ggml_unrelayout }
 #endif
 
+static int ref_logits_gemm_bf16_packed(const RadArgs* a, RadStream s)
+{
+    return ref_gemm_nt(a, s);
+}
+
+static int ref_logits_gemm_bf16_packed_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int rc = ref_gemm_nt_shape(p, n_p, operand, out);
+    if (rc == RAD_OK && operand == 2) out->dtype = RAD_F32;
+    return rc;
+}
+
 static const RadKernelInfo kKernels[] = {
 SIMPLE("ref_flow_unipc_step", "flow_unipc_step", "elem",
        "flow-prediction UniPC BH2 corrector and predictor", DT_FLOAT, ref_flow_unipc_step),
@@ -534,6 +546,10 @@ SIMPLE("ref_dequant_w4", "dequant_w4", "quant", "packed int4 weight to row-major
        ref_dequant_w4),
 
 SIMPLE("ref_gemm_nt", "gemm_nt", "gemm", "C = A B^T, f32 accumulate", DT_FLOAT, ref_gemm_nt),
+SIMPLE("ref_gemm_nt_bf16_packed", "gemm_nt_bf16_packed", "gemm",
+       "BF16 projection over the canonical weight plane", DT_FLOAT, ref_gemm_nt),
+SIMPLE("ref_logits_gemm_bf16_packed", "logits_gemm_bf16_packed", "vocab",
+       "FP32 logits over the canonical BF16 vocabulary plane", DT_FLOAT, ref_logits_gemm_bf16_packed),
 SIMPLE("ref_gemm_nt_multi", "gemm_nt_multi", "gemm",
        "up to three C = A B^T at one input, f32 accumulate", DT_FLOAT, ref_gemm_nt_multi),
 SIMPLE("ref_gemm_nt_bias", "gemm_nt_bias", "gemm", "C = A B^T + bias", DT_FLOAT,

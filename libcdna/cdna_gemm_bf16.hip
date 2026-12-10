@@ -3,6 +3,7 @@
  */
 
 #include <hip/hip_runtime.h>
+#include <cstdlib>
 #include <type_traits>
 #include <stdint.h>
 #include <cstring>
@@ -589,16 +590,26 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
 #if defined(RAD_CDNA2)
+    // A workgroup per output also wins for B1 at the measured shared gate/up
+    // and QSA indexer widths with K=2048.
+    static const bool wide_b1_rowsplit = [] {
+        const char* value = std::getenv("RADIANCE_CDNA2_B1_ROWSPLIT");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const bool rowsplit = N < 512 ||
+        (wide_b1_rowsplit && !f16 && M == 1 && K == 2048 && (N == 512 || N == 640));
     // Narrow decode and verify keep one workgroup per output channel to expose
     // enough parallelism. The BF16 row-split kernel widens directly to FP32 for FMA.
-    if (!f16 && N >= 512) {
+    if (!f16 && !rowsplit) {
         cdna2_small_bf16<false>(static_cast<const uint16_t*>(cdna_p(A)),
                                static_cast<const uint16_t*>(cdna_p(B)), cdna_p(Y),
                                (int)M, (int)N, (int)K, a_ld, y_ld, nt != 0, s);
         return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
     }
+#else
+    const bool rowsplit = N < 512;
 #endif
-    if (N < 512) {
+    if (rowsplit) {
 #define LAUNCH_RS(MTV)                                                                       \
     do {                                                                                     \
         if (!f16) CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 0>)), dim3((unsigned)N), dim3(256), s, \

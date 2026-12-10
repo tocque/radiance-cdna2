@@ -61,6 +61,7 @@ struct QsaIndexer {
          * indexer's largest ops) are skipped. Declared either way, so the graph and buffer plan do
          * not depend on it. */
         bool        emit_sel   = true;
+        PackedBf16Rows packed_proj = PackedBf16Rows::Off;
         /* The rows the score plane was declared with, 0 for max_tok. Fewer only where a step
          * wider than them is one sequence (RadBuildCtx::max_mixed_tok); such a step scores and
          * selects in windows of this many rows (step()). */
@@ -178,6 +179,7 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     const int64_t nw = (c.heads + 1) * c.head_dim;       /* the projection width */
 
+    proj.packed.rows = c.packed_proj;
     if (c.k_proj)
         RAD_ARCH_TRY(proj.declare(b, nm, g, nm.f("blk.%d.qsa_qk", l), nw, g.n_embd,
                                   RAD_SHARD_NONE, grp_layer(l), { c.qk_proj, c.k_proj }, in, w.qk));
