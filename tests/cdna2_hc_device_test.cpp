@@ -94,13 +94,14 @@ void compare(const char* operand, const std::vector<uint16_t>& got,
 }
 
 void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stream, int rows,
-            bool inject, bool f32_gain, bool odd_pitch, std::ofstream* output)
+            bool inject, bool f32_gain, bool odd_pitch, std::ofstream* output,
+            bool stress_exponents = true)
 {
     constexpr int x_pitch = kWidth + 11;
     constexpr int inject_pitch = kStreams + 3;
     const int up_pitch = kLowRank + (odd_pitch ? 5 : 8);
     const int h_pitch = kHidden + (odd_pitch ? 3 : 16);
-    const int down_pitch = kHidden + (odd_pitch ? 5 : 2);
+    const int down_pitch = kHidden + (odd_pitch ? 5 : 8);
     const int injw_pitch = kHidden + (odd_pitch ? 7 : 24);
     auto h = matrix(rows, kHidden, h_pitch, 13643, 1.0f);
     auto down = matrix(kLowRank, kHidden, down_pitch, 384, 0.03125f);
@@ -114,20 +115,22 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
 
     // The first stream mixes ordinary activations with two values below the FP16 range.
     // BF16-only products there either cancel or change the down gate by a finite amount.
-    gain[1] = gain[0];
-    for (int r = 0; r < rows; ++r) {
-        auto* row = h.data() + kGuard + r * h_pitch;
-        row[0] = rad_f32_to_bf16((r + 1) * 0x1p-27f);
-        row[1] = rad_f32_to_bf16(-(r + 1) * 0x1p-27f);
-        for (int j = 0; j < kWidth; ++j) {
-            row[kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[kWidth + j]) * 0x1p20f);
-            row[2 * kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[2 * kWidth + j]) * 0x1p-11f);
+    if (stress_exponents) {
+        gain[1] = gain[0];
+        for (int r = 0; r < rows; ++r) {
+            auto* row = h.data() + kGuard + r * h_pitch;
+            row[0] = rad_f32_to_bf16((r + 1) * 0x1p-27f);
+            row[1] = rad_f32_to_bf16(-(r + 1) * 0x1p-27f);
+            for (int j = 0; j < kWidth; ++j) {
+                row[kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[kWidth + j]) * 0x1p20f);
+                row[2 * kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[2 * kWidth + j]) * 0x1p-11f);
+            }
         }
-    }
-    for (int j = 0; j < kLowRank; ++j) {
-        auto* weight = down.data() + kGuard + j * down_pitch;
-        weight[0] = rad_f32_to_bf16(0x1p28f);
-        weight[1] = (j % 2 == 0) ? weight[0] : 0;
+        for (int j = 0; j < kLowRank; ++j) {
+            auto* weight = down.data() + kGuard + j * down_pitch;
+            weight[0] = rad_f32_to_bf16(0x1p28f);
+            weight[1] = (j % 2 == 0) ? weight[0] : 0;
+        }
     }
 
     std::vector<uint16_t> gain_bf16(kHidden);
@@ -229,6 +232,16 @@ int main(int argc, char** argv)
     }
     std::fprintf(stderr, "HC read M=4 inject=1 gain=f32 with odd pitches\n");
     verify(*gpu, *ref, stream, 4, true, true, true, output);
+    for (int rows : {8, 16, 17}) {
+        std::fprintf(stderr, "HC read M=%d inject=1 gain=f32\n", rows);
+        verify(*gpu, *ref, stream, rows, true, true, false, output);
+    }
+    for (int rows : {32, 33}) {
+        std::fprintf(stderr, "HC read M=%d inject=1 gain=f32\n", rows);
+        verify(*gpu, *ref, stream, rows, true, true, false, output, false);
+    }
+    std::fprintf(stderr, "HC read M=8 inject=1 gain=f32 with odd pitches\n");
+    verify(*gpu, *ref, stream, 8, true, true, true, output);
     hipcheck(hipStreamDestroy(stream), "destroy HC stream");
     if (output) {
         output_file.close();

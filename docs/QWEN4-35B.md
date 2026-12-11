@@ -91,6 +91,16 @@ GCD at TP2 or 0.24 GiB at TP4. `RADIANCE_CDNA2_B1_ROWSPLIT=1`
 selects the row-split projection for the B1 shared gate/up and QSA widths
 512 and 640 at K=2048.
 
+### BF16 HC down on CDNA2
+
+The 8192-to-256 HC down projection uses split-K MFMA for aligned BF16
+weights and chunks of at least five rows during prefill and decode. The
+FP32 partials reuse the up projection's scratch, and the reduction also
+applies SiLU before rounding to BF16. Set `RADIANCE_CDNA2_HC_DOWN_SPLIT_K=0`
+for the original path, `1` for the default, or `all` to also exercise
+split-K on one to four rows. One-row decode is faster on the fused path.
+The changed FP32 reduction order can change generated tokens.
+
 ### Experimental CDNA2 weight prefetch
 
 To prefetch the first 256 KiB of each GDN output projection on a second launch lane, set
