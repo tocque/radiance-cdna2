@@ -103,9 +103,9 @@ The changed FP32 reduction order can change generated tokens.
 
 ### Batch HC norm and MoE gather on CDNA2
 
-For TP2 batch tuning on one MI250, `RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH=1`
-enables the per-stream RMSNorm and per-gate injection kernels for BF16 HC
-chunks of 5–256 rows with four 2048-wide streams. The default is `0`.
+The per-stream RMSNorm and per-gate injection kernels are enabled for BF16 HC
+chunks of 5–256 rows with four 2048-wide streams.
+Set `RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH=0` to select the original kernel.
 `RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS` sets the fused MoE gather, all-reduce,
 and HC write limit for contiguous output and top-k up to eight. The default
 is 32 slots. Use `128` for up to 16 rows at top-8 or `256` for up to 32.

@@ -671,7 +671,7 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
 #if defined(RAD_CDNA2)
     static const bool split_norm_batch = [] {
         const char* value = getenv("RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH");
-        return value && strcmp(value, "1") == 0;
+        return !value || strcmp(value, "1") == 0;
     }();
     const bool bf16_mix = down->dtype == RAD_BF16 && up->dtype == RAD_BF16;
     const bool split_norm_geometry = split_norm_batch && bf16_mix &&
