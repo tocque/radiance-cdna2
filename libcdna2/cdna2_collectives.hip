@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <condition_variable>
@@ -43,6 +44,20 @@ constexpr size_t kMaxDoubleBufferedBytes = 2 * 1024 * 1024;
 constexpr char kKfdNodes[] = "/sys/class/kfd/kfd/topology/nodes";
 constexpr unsigned kPrefetchThreads = 128;
 constexpr size_t kPrefetchStride = 64;
+
+int hc_gather_max_slots()
+{
+    static const int max_slots = [] {
+        const char* value = std::getenv("RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS");
+        if (!value) return kDecodeGatherSlots;
+        const char* end = value + std::strlen(value);
+        int slots = 0;
+        const auto parsed = std::from_chars(value, end, slots);
+        return parsed.ec == std::errc{} && parsed.ptr == end && slots >= kDecodeGatherSlots
+            ? slots : kDecodeGatherSlots;
+    }();
+    return max_slots;
+}
 
 __device__ __forceinline__ void prefetch_weight(const uint8_t* weight, size_t lines)
 {
@@ -942,7 +957,9 @@ extern "C" int cdna2_rad_ar_gather_hc_write(const RadArgs* a, RadStream stream)
     if (top_k <= 0 || top_k > 64 || h.rows > INT_MAX / top_k)
         return CDNA_NO(RAD_E_SHAPE);
     const int slots = h.rows * (int)top_k;
-    if ((slots > kDecodeGatherSlots || top_k > kDecodeGatherTopK) && cdna_contig(cdna_opt(a, 5))) {
+    // The slot cap applies to flat output. Pitched output needs the fused collective.
+    if ((slots > hc_gather_max_slots() || top_k > kDecodeGatherTopK) &&
+        cdna_contig(cdna_opt(a, 5))) {
         RadArgs gather = *a;
         gather.n_t = 6;
         const int gather_rc = cdna_rad_moe_gather(&gather, stream);

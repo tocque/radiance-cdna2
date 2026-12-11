@@ -669,6 +669,13 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
     hipStream_t st = (hipStream_t)s;
 
 #if defined(RAD_CDNA2)
+    static const bool split_norm_batch = [] {
+        const char* value = getenv("RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const bool bf16_mix = down->dtype == RAD_BF16 && up->dtype == RAD_BF16;
+    const bool split_norm_geometry = split_norm_batch && bf16_mix &&
+        n == kHcNormWidth && hc == kHcNormStreams;
     enum class SplitDown { Off, Batch, All };
     static const SplitDown split_down = [] {
         const char* value = getenv("RADIANCE_CDNA2_HC_DOWN_SPLIT_K");
@@ -730,7 +737,14 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                      inj ? (uint16_t*)inj->data + r0 * inj_ld : nullptr, inj_ld, (int)n, (int)hc, \
                      eps, wadd)
 #if defined(RAD_CDNA2)
-        if (rc <= 4 && n % 4 == 0 && down->dtype == RAD_BF16 && up->dtype == RAD_BF16) {
+        const auto* inj_weights = injw ? static_cast<const uint16_t*>(injw->data) : nullptr;
+        auto* inj_out = inj ? static_cast<uint16_t*>(inj->data) + r0 * inj_ld : nullptr;
+        const auto launch_split_norm = [&](const uint16_t* gate_weights) {
+            cdna2_hc_norm_split(static_cast<const uint16_t*>(h->data) + r0 * hrow,
+                                hrow, w->data, w->dtype == RAD_F32, gate_weights, injw_ld,
+                                Nb, inj_out, inj_ld, rc, eps, wadd, st);
+        };
+        if (rc <= 4 && n % 4 == 0 && bf16_mix) {
             const bool qwen4_decode = rows <= 4 && n == 2048 && hc == 4 && lr == 256 && !q && !rq;
             auto launch_read = [&](auto tag) -> int {
                 using Chain = decltype(tag);
@@ -739,15 +753,10 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
                 const bool split_norm = use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNormSplit);
                 const bool small_down = use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcDown) &&
                     cdna_aligned(Nb, 4) && cdna_aligned(weights, 4) && down->stride[0] % 2 == 0;
-                const auto* inj_weights = injw ? static_cast<const uint16_t*>(injw->data) : nullptr;
-                auto* inj_out = inj ? static_cast<uint16_t*>(inj->data) + r0 * inj_ld : nullptr;
                 const bool down_inject = !use_split_down && split_norm && small_down && inj_weights &&
                     cdna2_variant_enabled(Cdna2Variant::HcDownInject);
                 if (split_norm) {
-                    cdna2_hc_norm_split(static_cast<const uint16_t*>(h->data) + r0 * hrow,
-                                        hrow, w->data, w->dtype == RAD_F32,
-                                        down_inject ? nullptr : inj_weights, injw_ld,
-                                        Nb, inj_out, inj_ld, rc, eps, wadd, st);
+                    launch_split_norm(down_inject ? nullptr : inj_weights);
                 } else if (use_hc_variants && cdna2_variant_enabled(Cdna2Variant::HcNorm)) {
                     HC_NORM(cdna2_hc_norm_qwen4_kernel);
                 } else {
@@ -783,7 +792,11 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
             if (e != RAD_OK) return e;
             continue;
         }
-        HC_NORM(hc_norm_kernel<GenUnchained>);
+        if (rc > 4 && split_norm_geometry) {
+            launch_split_norm(inj_weights);
+        } else {
+            HC_NORM(hc_norm_kernel<GenUnchained>);
+        }
 #else
         HC_NORM(hc_norm_kernel);
 #endif

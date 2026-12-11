@@ -170,6 +170,11 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     constexpr int max_slots = max_rows * top_k;
     constexpr std::array cases{
         HcCase{1, HcInput::GatherBf16, true, true},
+        HcCase{4, HcInput::GatherBf16, false, true},
+        HcCase{5, HcInput::GatherF32, false, true},
+        HcCase{8, HcInput::GatherBf16, false, true},
+        HcCase{16, HcInput::GatherF32, false, true},
+        HcCase{32, HcInput::GatherBf16, false, true},  // 256 slots fit the CTA's LDS inverse.
         HcCase{33, HcInput::GatherBf16, false, true},
         HcCase{4, HcInput::GatherF32, true},
         HcCase{33, HcInput::GatherBf16, true, true},

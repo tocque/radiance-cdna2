@@ -101,6 +101,18 @@ for the original path, `1` for the default, or `all` to also exercise
 split-K on one to four rows. One-row decode is faster on the fused path.
 The changed FP32 reduction order can change generated tokens.
 
+### Batch HC norm and MoE gather on CDNA2
+
+For TP2 batch tuning on one MI250, `RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH=1`
+enables the per-stream RMSNorm and per-gate injection kernels for BF16 HC
+chunks of 5–256 rows with four 2048-wide streams. The default is `0`.
+`RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS` sets the fused MoE gather, all-reduce,
+and HC write limit for contiguous output and top-k up to eight. The default
+is 32 slots. Use `128` for up to 16 rows at top-8 or `256` for up to 32.
+Above 256 slots the fused kernel uses its existing scratch inverse. The
+limits apply to both prefill and decode. Set the options before starting
+the server.
+
 ### Experimental CDNA2 weight prefetch
 
 To prefetch the first 256 KiB of each GDN output projection on a second launch lane, set

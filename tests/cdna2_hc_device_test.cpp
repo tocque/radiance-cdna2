@@ -95,17 +95,17 @@ void compare(const char* operand, const std::vector<uint16_t>& got,
 
 void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stream, int rows,
             bool inject, bool f32_gain, bool odd_pitch, std::ofstream* output,
-            bool stress_exponents = true)
+            bool stress_exponents = true, int lowrank = kLowRank)
 {
     constexpr int x_pitch = kWidth + 11;
     constexpr int inject_pitch = kStreams + 3;
-    const int up_pitch = kLowRank + (odd_pitch ? 5 : 8);
+    const int up_pitch = lowrank + (odd_pitch ? 5 : 8);
     const int h_pitch = kHidden + (odd_pitch ? 3 : 16);
     const int down_pitch = kHidden + (odd_pitch ? 5 : 8);
     const int injw_pitch = kHidden + (odd_pitch ? 7 : 24);
     auto h = matrix(rows, kHidden, h_pitch, 13643, 1.0f);
-    auto down = matrix(kLowRank, kHidden, down_pitch, 384, 0.03125f);
-    auto up = matrix(kHidden, kLowRank, up_pitch, 7177, 0.25f);
+    auto down = matrix(lowrank, kHidden, down_pitch, 384, 0.03125f);
+    auto up = matrix(kHidden, lowrank, up_pitch, 7177, 0.25f);
     auto injw = matrix(kStreams, kHidden, injw_pitch, 5001, 0.0625f);
     auto x = guarded(rows, x_pitch);
     auto inj = guarded(rows, inject_pitch);
@@ -126,7 +126,7 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
                 row[2 * kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[2 * kWidth + j]) * 0x1p-11f);
             }
         }
-        for (int j = 0; j < kLowRank; ++j) {
+        for (int j = 0; j < lowrank; ++j) {
             auto* weight = down.data() + kGuard + j * down_pitch;
             weight[0] = rad_f32_to_bf16(0x1p28f);
             weight[1] = (j % 2 == 0) ? weight[0] : 0;
@@ -142,8 +142,8 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
         return std::array{
             tens(hv + kGuard, RAD_BF16, {rows, kHidden}, {h_pitch, 1}),
             f32_gain ? tens(wf, RAD_F32, {kHidden}) : tens(wb, RAD_BF16, {kHidden}),
-            tens(dv + kGuard, RAD_BF16, {kLowRank, kHidden}, {down_pitch, 1}),
-            tens(uv + kGuard, RAD_BF16, {kHidden, kLowRank}, {up_pitch, 1}),
+            tens(dv + kGuard, RAD_BF16, {lowrank, kHidden}, {down_pitch, 1}),
+            tens(uv + kGuard, RAD_BF16, {kHidden, lowrank}, {up_pitch, 1}),
             inject ? tens(iwv + kGuard, RAD_BF16, {kStreams, kHidden}, {injw_pitch, 1}) : RadTensor{},
             tens(xv + kGuard, RAD_BF16, {rows, kWidth}, {x_pitch, 1}),
             inject ? tens(iv + kGuard, RAD_BF16, {rows, kStreams}, {inject_pitch, 1}) : RadTensor{},
@@ -153,7 +153,7 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
                               injw.data(), x.data(), inj.data());
     const auto device = tensors(dh.p, dwf.p, dwb.p, dd.p, du.p, diw.p, dx.p, dinj.p);
     const auto params = { RAD_INT("M", rows), RAD_INT("n", kWidth), RAD_INT("hc", kStreams),
-                          RAD_INT("lowrank", kLowRank), RAD_STR("dtype", "bf16"), RAD_STR("mix", "bf16"),
+                          RAD_INT("lowrank", lowrank), RAD_STR("dtype", "bf16"), RAD_STR("mix", "bf16"),
                           RAD_F64("eps", 1e-6), RAD_F64("wadd", 1.0) };
     RadArgs args{};
     args.t = host.data();
@@ -242,6 +242,10 @@ int main(int argc, char** argv)
     }
     std::fprintf(stderr, "HC read M=8 inject=1 gain=f32 with odd pitches\n");
     verify(*gpu, *ref, stream, 8, true, true, true, output);
+    // The second HC chunk has five rows and also runs the batch norm when enabled.
+    // A smaller projection keeps the reference check focused on chunk indexing.
+    std::fprintf(stderr, "HC read M=261 lowrank=32 inject=1 gain=bf16 with odd pitches\n");
+    verify(*gpu, *ref, stream, 261, true, false, true, output, false, 32);
     hipcheck(hipStreamDestroy(stream), "destroy HC stream");
     if (output) {
         output_file.close();
