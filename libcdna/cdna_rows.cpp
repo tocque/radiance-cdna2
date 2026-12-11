@@ -12,6 +12,7 @@
 
 #ifdef RAD_CDNA2
 #include "cdna2_variants.h"
+#include "rad_cdna2_moe_limits.h"
 
 static constexpr char kPluginName[] = "libcdna2";
 static constexpr char kPluginDescription[] =
@@ -103,7 +104,7 @@ static const RadConstraint cGdnConvRecurrentPrefetch[] = {
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
 #ifdef RAD_CDNA2
 static const RadConstraint cCdna2GemmPacked[] = {
-    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16), C_GE("N", 16), C_DIV("N", 16),
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16 * 65535), C_GE("N", 16), C_DIV("N", 16),
     C_GE("K", 32), C_DIV("K", 32),
 };
 
@@ -178,7 +179,7 @@ static const RadConstraint cGemmM16[] = {
 };
 #ifdef RAD_CDNA2
 static const RadConstraint cGdnInputAb[] = {
-    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 4), C_GE("K", 8), C_DIV("K", 8),
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_GE("K", 8), C_DIV("K", 8),
     C_GE("N", 512), C_GE("ab_n", 5), C_LE("ab_n", 511)
 };
 #endif
@@ -428,7 +429,8 @@ static const RadConstraint cMoeGather[]  = { C_IN("dtype", "bf16") };
 #ifdef RAD_CDNA2
 static const RadConstraint cMoeGemmBf16[] = { C_IN("dtype", "bf16"), C_DIV("K", 8) };
 static const RadConstraint cMoeGemmSiluBf16[] = {
-    C_IN("dtype", "bf16"), C_IN("a_order", "token"), C_GE("M", 1), C_LE("M", 4),
+    C_IN("dtype", "bf16"), C_IN("a_order", "token"), C_GE("M", 1),
+    C_LE("M", rad::cdna2::kMoeSiluMaxRows),
     C_EQ("N", 1024), C_EQ("K", 2048), C_EQ("top_k", 8),
     C_GE("n_expert", 64), C_LE("n_expert", 128), C_DIV("n_expert", 64)
 };
@@ -1032,7 +1034,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, cdna2_prefetch_layout, nullptr, nullptr },
     { "gemm_nt_bf16_packed", "gemm_nt_bf16_packed", "gemm",
       "Weight-paired BF16 MFMA projection with K split among Wave64s",
-      "M=1..16, N divisible by 16, K divisible by 32",
+      "16-row tiles, N divisible by 16, K divisible by 32",
       "BF16 a, weights and y, FP32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2GemmPacked), tCdna2GemmPacked,
       NELEM(tCdna2GemmPacked), cdna2_tune_gemm_packed,
@@ -1040,7 +1042,7 @@ static const RadKernelInfo kKernels[] = {
       cdna2_relayout_gemm_packed, cdna_shape_gemm_nt, cdna2_unrelayout_gemm_packed },
     { "logits_gemm_bf16_packed", "logits_gemm_bf16_packed", "vocab",
       "Weight-paired BF16 MFMA logits projection with K split among Wave64s",
-      "M=1..16, N divisible by 16, K divisible by 32",
+      "16-row tiles, N divisible by 16, K divisible by 32",
       "BF16 a and weights, FP32 output and accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2GemmPacked), tCdna2GemmPacked,
       NELEM(tCdna2GemmPacked), cdna2_tune_gemm_packed,
@@ -1062,14 +1064,14 @@ static const RadKernelInfo kKernels[] = {
       cdna2_ar_gather_hc_write_scratch, nullptr, nullptr, cdna_shape_ar_gather_hc_write },
     { "moe_gemm_silu_bf16", "moe_gemm_silu", "moe",
       "The routed BF16 gate/up projection and SwiGLU within a single Wave64 per output",
-      "M=1..4, N=1024, K=2048, 64 or 128 local experts, top-k=8, token input",
+      "M=1..8192, N=1024, K=2048, 64 or 128 local experts, top-k=8, token input",
       "BF16 activation and weights, FP32 GEMV, BF16 gate and up rounding, BF16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeGemmSiluBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_silu_bf16, nullptr, nullptr, nullptr,
       cdna_shape_moe_gemm_silu },
     { "gdn_input_ab_bf16", "gdn_input_ab", "gdn",
       "GDN main input and a/b GEMMs in separate CTA regions of one dispatch",
-      "M <= 4, K a multiple of 8, N >= 512, 5 <= ab_n <= 511",
+      "GEMV up to 4 rows, then tiled MFMA for the main GEMM; K a multiple of 8, N >= 512, 5 <= ab_n <= 511",
       "bf16 a, weights and separate outputs, fp32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGdnInputAb), tGemmM16, NELEM(tGemmM16), nullptr,
       nullptr, nullptr, cdna_rad_gdn_input_ab_bf16, nullptr, nullptr, nullptr, cdna_shape_gdn_input_ab },
@@ -1093,7 +1095,8 @@ static const RadKernelInfo* registered_kernels(int& count)
                                                    + cdna2_variant_enabled(Cdna2Variant::GatherAr);
         for (int i = 0; i < base_count; ++i) selected.kernels[i] = kKernels[i];
         selected.count = base_count;
-        if (cdna2_variant_enabled(Cdna2Variant::MoeSilu) && cdna2_variant_enabled(Cdna2Variant::Moe))
+        if (cdna2_variant_enabled(Cdna2Variant::Moe) &&
+            (cdna2_variant_enabled(Cdna2Variant::MoeSilu) || rad::cdna2::moe_silu_rows_override()))
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 2];
         if (cdna2_variant_enabled(Cdna2Variant::GdnInputAb))
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 1];

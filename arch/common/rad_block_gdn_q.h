@@ -65,6 +65,8 @@ struct GdnQ {
         int64_t n_head_k_all = 0, n_head_v_all = 0;
         /* Let a backend combine the separate plain BF16 input and a|b GEMMs. */
         bool    fuse_input_ab = false;
+        int64_t input_ab_max_rows = 4;
+        int64_t direct_recurrent_max_rows = 1;
         PackedBf16Rows packed_out = PackedBf16Rows::Off;
         int64_t fused_prefetch_bytes = 0, fused_prefetch_blocks = 8;
         bool    uneven() const { return k_first >= 0; }
@@ -142,6 +144,8 @@ struct GdnQ {
     /* Whether op_cr writes the out projection's codes; otherwise q_o follows it. */
     bool    cr_codes = false;
     int64_t cr_rows = 0;
+    rad_op op_cr_direct_batch = 0;
+    int64_t cr_direct_batch_rows = 0;
     /* Tree verification (rad_drafter_tree): the fold's `_tree` form over a step's decode rows,
      * which honours RadBatch::spec_parent (a row continues from its parent's state and
      * convolution window). Declared only when `tree` is set before declare; 0 where no library
@@ -408,11 +412,12 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", ab_dim),
                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w_ab)), {w.h.x}, {w.ab});
-    if (cfg.fuse_input_ab && !ab_lane && in.w_dtype == RAD_BF16 && g.act_dtype == RAD_BF16 &&
+    if (cfg.fuse_input_ab && cfg.input_ab_max_rows > 0 && !ab_lane &&
+        in.w_dtype == RAD_BF16 && g.act_dtype == RAD_BF16 &&
         rad_op_declared(b, "gdn_input_ab") &&
         !rad_lora_source_targeted(b, s.in_qkv) && !rad_lora_source_targeted(b, s.in_z) &&
         !rad_lora_source_targeted(b, s.in_a) && !rad_lora_source_targeted(b, s.in_b)) {
-        input_ab_rows = std::min<int64_t>(g.max_tok, 4);
+        input_ab_rows = std::min(g.max_tok, cfg.input_ab_max_rows);
         op_input_ab = rw(b, RAD_OP_OPT(b, "gdn_input_ab",
                              RAD_PARAMS(RAD_RANGE("M", 1, input_ab_rows), RAD_INT("N", in.N),
                                         RAD_INT("K", in.K), RAD_INT("ab_n", ab_dim),
@@ -487,7 +492,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         // decode rows in the batch, including the decode prefix of a mixed step.
         const int64_t max_batch_tokens = g.max_seqs > 0 && g.max_seqs <= g.max_tok / hi
                                          ? g.max_seqs * hi : g.max_tok;
-        const RadParam cp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+        RadParam cp[] = { RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
                                 RAD_INT("head_v", cfg.head_v),
                                 RAD_INT("conv_width", cfg.conv_width),
                                 RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
@@ -509,6 +514,16 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         /* The fold's window is the conv cache's depth, conv_width - 2 + 1 + max_spec, which
          * its kernel holds in registers: a deployment drafting deeper keeps the pair. */
         if (op_cr && g.max_spec + 1 <= hi) cr_rows = hi;
+        if (op_cr && !had && !cr_codes && g.max_spec == 0 && g.act_dtype == RAD_BF16 &&
+            cfg.direct_recurrent_max_rows > 1) {
+            cr_direct_batch_rows = std::min({g.max_tok, g.max_seqs, cfg.direct_recurrent_max_rows});
+            if (cr_direct_batch_rows > 1) {
+                cp[0] = RAD_INT("q_len", 1);
+                cp[sizeof cp / sizeof *cp - 1] = RAD_INT("max_batch_tokens", cr_direct_batch_rows);
+                op_cr_direct_batch = rw(b, rad_decl_op(b, cr_name, cp, (int)(sizeof cp / sizeof *cp),
+                                                     cw, 4), {w.in.x, w.ab}, {w.o.x});
+            }
+        }
     }
     if (tree && g.max_spec > 0) {
         /* The chain fold's codes and `group` (cr_codes above): the rotated form where the chain's
@@ -766,6 +781,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const bool use_cr_prefetch = op_cr_prefetch && batch->phase == RAD_PHASE_DECODE &&
         D == 1 && P == 0 && T == 1 && qd == 1 &&
         batch->n_spec == 0 && batch->draft_pass == 0 && !batch->spec_parent;
+    const bool use_cr_direct_batch = op_cr_direct_batch && qd == 1 && D > 1 &&
+        D == DT && D <= cr_direct_batch_rows && !batch->num_accepted && !batch->spec_parent;
 
     /* The recurrent update at decode heights runs one workgroup per (sequence, head) and leaves the
      * card's memory mostly idle, so the out-projection's weight is read into the on-die cache
@@ -815,7 +832,9 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     use_cr_prefetch ? RAD_W(out.weight_for(T)) : RAD_NONE,
         };
         const int arg_count = (int)(sizeof args / sizeof *args) - (use_cr_prefetch ? 0 : 1);
-        rad_issue(c, use_cr_prefetch ? op_cr_prefetch : op_cr, args, arg_count, qd);
+        const rad_op cr = use_cr_prefetch ? op_cr_prefetch :
+                          use_cr_direct_batch ? op_cr_direct_batch : op_cr;
+        rad_issue(c, cr, args, arg_count, qd);
         if (w.o.cq() && !cr_codes) q_o.step(c, T, 0, DT);
     } else if (D > 0) {
         RAD_ISSUE_N(c, op_conv_update, qd,

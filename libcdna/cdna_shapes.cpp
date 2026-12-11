@@ -9,6 +9,9 @@
 
 #include "cdna_plugin.h"
 #include "rad_sample.h"
+#ifdef RAD_CDNA2
+#include "rad_cdna2_moe_limits.h"
+#endif
 
 static inline const char* cdna_pgets(const RadParam* p, int n_p, const char* k)
 {
@@ -46,7 +49,7 @@ int cdna_shape_gdn_input_ab(const RadParam* p, int n_p, int operand, RadOpdDesc*
 {
     const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);
     const int64_t ab_n = pi(p, n_p, "ab_n", 0);
-    if (m < 1 || m > 4 || n < 512 || ab_n < 5 || ab_n >= 512 || k <= 0 || k % 8 != 0 ||
+    if (m < 1 || m > INT32_MAX || n < 512 || ab_n < 5 || ab_n >= 512 || k <= 0 || k % 8 != 0 ||
         dt_act(p, n_p, "dtype") != RAD_BF16)
         return RAD_E_UNSUPPORTED;
     const RadOpdDesc list[] = {
@@ -64,7 +67,8 @@ int cdna_shape_moe_gemm_silu(const RadParam* p, int n_p, int operand, RadOpdDesc
     const int64_t M = pi(p, n_p, "M", 0), N = pi(p, n_p, "N", 0), K = pi(p, n_p, "K", 0);
     const int64_t ne = pi(p, n_p, "n_expert", 0), top_k = pi(p, n_p, "top_k", 0);
     const char* order = cdna_pgets(p, n_p, "a_order");
-    if (M < 1 || M > 4 || N != 1024 || K != 2048 || top_k != 8 || (ne != 64 && ne != 128) ||
+    if (M < 1 || M > rad::cdna2::kMoeSiluMaxRows ||
+        N != 1024 || K != 2048 || top_k != 8 || (ne != 64 && ne != 128) ||
         !order || std::strcmp(order, "token") != 0 || dt_act(p, n_p, "dtype") != RAD_BF16)
         return RAD_E_UNSUPPORTED;
     const int64_t slots = M * top_k;

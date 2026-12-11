@@ -5,9 +5,28 @@
 #include "cdna2_mfma.h"
 #include "cdna2_variants.h"
 #include "cdna_launch.h"
+#include <charconv>
+#include <cstring>
 #include <type_traits>
 
 namespace {
+
+inline int cdna2_bf16_row_limit(const char* name, int default_rows, int max_rows)
+{
+    const char* value = std::getenv(name);
+    if (!value) return default_rows;
+    const char* end = value + std::strlen(value);
+    int rows = 0;
+    const auto parsed = std::from_chars(value, end, rows);
+    return parsed.ec == std::errc{} && parsed.ptr == end && rows >= 0 && rows <= max_rows
+        ? rows : default_rows;
+}
+
+inline bool cdna2_wide_rowsplit(int64_t m, int64_t n, int64_t k)
+{
+    static const int limit = cdna2_bf16_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
+    return m > 0 && m <= limit && (n < 512 || (k == 2048 && (n == 512 || n == 640)));
+}
 
 template <bool YF32>
 using Cdna2Output = std::conditional_t<YF32, float, uint16_t>;
@@ -78,16 +97,15 @@ __global__ void cdna2_gemv_bf16_kernel(const uint16_t* __restrict__ a,
     cdna2_gemv_bf16_body<LANES, MT, YF32, NT>(a, w, y, m, n, k, lda, ldy, blockIdx.x);
 }
 
-template <bool YF32>
-__global__ void cdna2_skinny_mfma_kernel(const uint16_t* __restrict__ a,
-                                       const uint16_t* __restrict__ w,
-                                       Cdna2Output<YF32>* __restrict__ y,
-                                       int m, int n, int k, int64_t lda, int64_t ldy)
+template <bool YF32, int Waves>
+__device__ __forceinline__ void cdna2_skinny_mfma_body(
+    const uint16_t* __restrict__ a, const uint16_t* __restrict__ w,
+    Cdna2Output<YF32>* __restrict__ y, int m, int n, int k, int64_t lda, int64_t ldy, int tile)
 {
     const int lane = threadIdx.x % kWave;
     const int row = lane % 16;
     const int group = lane / 16;
-    const int col = blockIdx.x * 64 + threadIdx.x / kWave * 16 + row;
+    const int col = tile * (Waves * 16) + threadIdx.x / kWave * 16 + row;
     v4float acc{};
     for (int base = 0; base < k; base += 16) {
         const int j = base + group * 4;
@@ -109,11 +127,32 @@ __global__ void cdna2_skinny_mfma_kernel(const uint16_t* __restrict__ a,
     }
 }
 
+template <bool YF32, bool Tiled = false>
+__global__ void cdna2_skinny_mfma_kernel(const uint16_t* __restrict__ a,
+                                       const uint16_t* __restrict__ w,
+                                       Cdna2Output<YF32>* __restrict__ y,
+                                       int m, int n, int k, int64_t lda, int64_t ldy)
+{
+    if constexpr (Tiled) {
+        const int first_row = blockIdx.y * 16;
+        a += int64_t(first_row) * lda;
+        y += int64_t(first_row) * ldy;
+        m = min(m - first_row, 16);
+    }
+    cdna2_skinny_mfma_body<YF32, 4>(a, w, y, m, n, k, lda, ldy, blockIdx.x);
+}
+
 template <bool YF32>
 void cdna2_small_bf16(const uint16_t* a, const uint16_t* w, void* y,
                      int m, int n, int k, int64_t lda, int64_t ldy, bool nt, hipStream_t stream)
 {
     auto* out = static_cast<Cdna2Output<YF32>*>(y);
+    if (m > 16) {
+        CDNA_KLAUNCH(CDNA_KNAME((cdna2_skinny_mfma_kernel<YF32, true>)),
+                     dim3((n + 63) / 64, (m + 15) / 16), dim3(256), stream,
+                     a, w, out, m, n, k, lda, ldy);
+        return;
+    }
     if (m > 4) {
         CDNA_KLAUNCH(cdna2_skinny_mfma_kernel<YF32>, dim3((n + 63) / 64), dim3(256),
                      stream, a, w, out, m, n, k, lda, ldy);

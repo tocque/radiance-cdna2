@@ -188,11 +188,20 @@ gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict_
                      uint16_t* __restrict__ y, int M, int N, int K, long long a_ld, long long y_ld)
 {
     __shared__ float red[4][MT];
+    if constexpr (MT == 16 && F16 == 0) {
+        const int row = blockIdx.y * MT;
+        a += int64_t(row) * a_ld;
+        y += int64_t(row) * y_ld;
+        M = min(M - row, MT);
+    }
     gemm_rowsplit_body<MT, F16, 256>(a, b, y, M, blockIdx.x, K, a_ld, y_ld, red);
 }
 
 #if defined(RAD_CDNA2)
 constexpr int kGdnInputAbThreads = 128;
+constexpr int kGdnInputTileRows = 16;
+constexpr int kGdnAbTileRows = kGdnInputTileRows / 2;
+constexpr int kGdnInputTileCols = kGdnInputAbThreads / kWave * 16;
 
 template <int Lanes, int MT, bool NT>
 __global__ void __launch_bounds__(kGdnInputAbThreads)
@@ -211,10 +220,41 @@ gdn_input_ab_kernel(const uint16_t* __restrict__ a,
     }
 }
 
+__global__ void __launch_bounds__(kGdnInputAbThreads)
+gdn_input_ab_mfma_kernel(const uint16_t* __restrict__ a,
+                         const uint16_t* __restrict__ w, const uint16_t* __restrict__ w_ab,
+                         uint16_t* __restrict__ y, uint16_t* __restrict__ y_ab,
+                         int m, int n, int ab_n, int ab_blocks, int k,
+                         int64_t lda, int64_t ldy, int64_t ldy_ab)
+{
+    const int tile = blockIdx.x;
+    const int first = blockIdx.y * kGdnInputTileRows;
+    if (tile < ab_blocks) {
+        const bool upper = tile >= ab_n;
+        const int r = first + (upper ? kGdnAbTileRows : 0);
+        if (r >= m) return;
+        const int col = upper ? tile - ab_n : tile;
+        __shared__ float red[4][kGdnAbTileRows];
+        gemm_rowsplit_body<kGdnAbTileRows, 0, kGdnInputAbThreads>(
+            a + r * lda, w_ab, y_ab + r * ldy_ab, m - r, col, k, lda, ldy_ab, red);
+    } else {
+        cdna2_skinny_mfma_body<false, kGdnInputAbThreads / kWave>(
+            a + first * lda, w, y + first * ldy, m - first, n, k, lda, ldy, tile - ab_blocks);
+    }
+}
+
 void launch_gdn_input_ab(const uint16_t* a, const uint16_t* w, const uint16_t* w_ab,
                          uint16_t* y, uint16_t* y_ab, int m, int n, int ab_n, int k,
                          int64_t lda, int64_t ldy, int64_t ldy_ab, bool nt, hipStream_t stream)
 {
+    if (m > 4) {
+        const int ab_blocks = m <= kGdnAbTileRows ? ab_n : 2 * ab_n;
+        const dim3 grid(ab_blocks + 1 + (n - 1) / kGdnInputTileCols,
+                        1 + (m - 1) / kGdnInputTileRows);
+        CDNA_KLAUNCH(gdn_input_ab_mfma_kernel, grid, dim3(kGdnInputAbThreads), stream,
+                     a, w, w_ab, y, y_ab, m, n, ab_n, ab_blocks, k, lda, ldy, ldy_ab);
+        return;
+    }
     const auto launch = [&](auto lanes, auto rows, auto non_temporal) {
         constexpr int Lanes = decltype(lanes)::value;
         constexpr int MT = decltype(rows)::value;
@@ -580,7 +620,13 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     const long long y_ld = cdna_rows_pitch(Y, N, &M);
     const long long a_ld = cdna_rows_pitch(A, K, &ma);
     if (y_ld < 0 || a_ld < 0 || (a_ld % 8) != 0) return CDNA_NO(RAD_E_STRIDE);
-    if (M <= 0 || M > 16 || ma < M) return CDNA_NO(RAD_E_SHAPE);
+    if (M <= 0 || ma < M) return CDNA_NO(RAD_E_SHAPE);
+#if defined(RAD_CDNA2)
+    const bool wide_rowsplit = A->dtype == RAD_BF16 && cdna2_wide_rowsplit(M, N, K);
+    if (M > 16 && !wide_rowsplit) return CDNA_NO(RAD_E_SHAPE);
+#else
+    if (M > 16) return CDNA_NO(RAD_E_SHAPE);
+#endif
     if (!cdna_aligned(cdna_p(A), 16) || !cdna_aligned(cdna_p(B), 16)) return CDNA_NO(RAD_E_ALIGN);
 
     CdnaGemmCfg cfg;
@@ -596,7 +642,7 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
         const char* value = std::getenv("RADIANCE_CDNA2_B1_ROWSPLIT");
         return value && std::strcmp(value, "1") == 0;
     }();
-    const bool rowsplit = N < 512 ||
+    const bool rowsplit = N < 512 || wide_rowsplit ||
         (wide_b1_rowsplit && !f16 && M == 1 && K == 2048 && (N == 512 || N == 640));
     // Narrow decode and verify keep one workgroup per output channel to expose
     // enough parallelism. The BF16 row-split kernel widens directly to FP32 for FMA.
@@ -612,7 +658,7 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     if (rowsplit) {
 #define LAUNCH_RS(MTV)                                                                       \
     do {                                                                                     \
-        if (!f16) CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 0>)), dim3((unsigned)N), dim3(256), s, \
+        if (!f16) CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 0>)), dim3((unsigned)N, (M + MTV - 1) / MTV), dim3(256), s, \
                                (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B),       \
                                (uint16_t*)cdna_p(Y), (int)M, (int)N, (int)K, a_ld, y_ld);    \
         else      CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 1>)), dim3((unsigned)N), dim3(256), s, \
@@ -678,7 +724,7 @@ extern "C" int cdna_rad_gdn_input_ab_bf16(const RadArgs* a, RadStream stream)
     if (lda < k || lda % 8 != 0 || ldy < n || ldy_ab < ab_n ||
         !cdna_contig(W) || !cdna_contig(Wab))
         return CDNA_NO(RAD_E_STRIDE);
-    if (m < 1 || m > 4 || ma < m || mab != m) return CDNA_NO(RAD_E_SHAPE);
+    if (m < 1 || m > INT32_MAX || ma < m || mab != m) return CDNA_NO(RAD_E_SHAPE);
     if (!cdna_aligned(cdna_p(A), 16) || !cdna_aligned(cdna_p(W), 16) ||
         !cdna_aligned(cdna_p(Wab), 16) || !cdna_aligned(cdna_p(Y), 2) ||
         !cdna_aligned(cdna_p(Yab), 2))

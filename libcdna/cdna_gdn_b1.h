@@ -55,8 +55,9 @@ __device__ __forceinline__ float gdn_b1_conv_channel(const GdnB1Conv& p, uint16_
 
 /* Per head, the virtual waves retain the standalone recurrence's reduction order. */
 template <int Heads, bool PerHead>
-__device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
-                                                          const GdnB1Conv& c, unsigned* arrivals)
+__device__ __forceinline__ void gdn_conv_recurrent_direct_body(
+    const GdnRuArgs& p, const GdnB1Conv& c, unsigned* arrivals, int row,
+    unsigned cv_slot, unsigned state_slot)
 {
     constexpr int key_heads = Heads / kGdnB1Group;
     constexpr int heads_per_block = PerHead ? 1 : kGdnB1Group;
@@ -68,11 +69,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
     __shared__ float decay[heads_per_block], beta[heads_per_block];
     __shared__ float norms[heads_per_block][kNWV];
     __shared__ bool advance_qk;
-
-    const int bos = p.cu[0], eos = p.cu[1];
-    const unsigned cv_slot = c.idx ? (unsigned)c.idx[0] : 0u;
-    if (bos != 0 || eos != 1 || cv_slot >= c.slots) return;
-    const unsigned state_slot = (unsigned)p.sidx[0];
 
     const int block = (int)blockIdx.x, tid = (int)threadIdx.x;
     const int group = PerHead ? block / kGdnB1Group : block;
@@ -133,13 +129,13 @@ __device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
 
     if (tid < heads_per_block * kGV) {
         const int zh = tid / kGV, el = tid % kGV;
-        const float raw = bf16_to_f32(p.z[(first_head + zh) * kGV + el]);
+        const float raw = bf16_to_f32(p.z[row * p.z_ld + (first_head + zh) * kGV + el]);
         z[zh][el] = p.act ? gdn_sigmoid(raw) : raw * gdn_sigmoid(raw);
     }
     if (tid < heads_per_block) {
         const int gh = first_head + tid;
-        const float a = bf16_to_f32(((const uint16_t*)p.a)[gh]);
-        const float b = bf16_to_f32(((const uint16_t*)p.b)[gh]);
+        const float a = bf16_to_f32(((const uint16_t*)p.a)[row * p.a_ld + gh]);
+        const float b = bf16_to_f32(((const uint16_t*)p.b)[row * p.b_ld + gh]);
         const float g = -expf(p.alog[gh]) * gdn_softplus(a + p.dtb[gh], p.spthr);
         decay[tid] = expf(g);
         beta[tid] = gdn_sigmoid(b);
@@ -204,6 +200,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
     }
     lds_barrier();
     if (lead) {
+        const long output_base = row * p.o_ld;
         float tot = 0.0f;
 #pragma unroll
         for (int i = 0; i < kNWV; ++i) tot += norms[part][i];
@@ -212,9 +209,33 @@ __device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
         for (int pass = 0; pass < heads_per_block; ++pass) {
             const int row = jf * rows_per_access + r0 + pass * rows_per_pass;
             const float nw = ((const float*)p.nw)[row];
-            p.o[h * kGV + row] = f32_to_bf16(out[pass] * sc * nw * z[part][row]);
+            p.o[output_base + h * kGV + row] = f32_to_bf16(out[pass] * sc * nw * z[part][row]);
         }
     }
+}
+
+template <int Heads, bool PerHead>
+__device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
+                                                          const GdnB1Conv& c, unsigned* arrivals)
+{
+    const int bos = p.cu[0], eos = p.cu[1];
+    const unsigned cv_slot = c.idx ? (unsigned)c.idx[0] : 0u;
+    if (bos != 0 || eos != 1 || cv_slot >= c.slots) return;
+    gdn_conv_recurrent_direct_body<Heads, PerHead>(p, c, arrivals, 0, cv_slot, p.sidx[0]);
+}
+
+template <int Heads>
+__global__ __launch_bounds__(kTHR)
+void gdn_conv_recurrent_direct_batch_kernel(const GdnRuArgs p, GdnB1Conv c,
+                                            long x_pitch, long idx_pitch, int rows)
+{
+    const int seq = blockIdx.y;
+    const int bos = p.cu[seq], eos = p.cu[seq + 1];
+    const unsigned cv_slot = c.idx ? (unsigned)c.idx[seq * idx_pitch] : (unsigned)seq;
+    if (bos < 0 || bos >= rows || eos != bos + 1 || cv_slot >= c.slots) return;
+    const unsigned state_slot = p.sidx[seq * p.sidx_ld];
+    c.x += bos * x_pitch;
+    gdn_conv_recurrent_direct_body<Heads, false>(p, c, nullptr, bos, cv_slot, state_slot);
 }
 
 // Both V heads of one Q/K group share a workgroup and own their convolution history.

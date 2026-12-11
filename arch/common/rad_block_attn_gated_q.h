@@ -134,6 +134,7 @@ struct AttnGatedQ {
      * every step takes op_pf_o. */
     rad_op     op_pf_o_v = 0;
     int64_t    pf_o_v_rows = 0;
+    int64_t    pf_o_max_rows = kPrefetchRows;
     bool       pf_o_decode_only = false;
     bool       pf_o_lane1 = false;
     /* The most rows of a decode step whose k and v projections are issued in front of the q|gate
@@ -965,7 +966,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     if (!pf_o_decode_only || batch->phase == RAD_PHASE_DECODE)
-        prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T, pf_o_lane1);
+        prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o,
+                         o.w, T, pf_o_lane1, pf_o_max_rows);
 
     /* Fused or unfused prologue. The fused kernel takes the whole [q|gate] projection and splits it
      * itself, and rotates k in place like the unfused ops. It reads one rotary component per

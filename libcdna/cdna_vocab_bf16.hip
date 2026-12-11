@@ -519,7 +519,8 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
     }
 
 #if defined(RAD_CDNA2)
-    if (!wq && M <= kSkinnyArmMax) {
+    static const int skinny_max = cdna2_bf16_row_limit("RADIANCE_CDNA2_SKINNY_MAX_ROWS", kSkinnyArmMax, 16 * 65535);
+    if (!wq && (M <= kSkinnyArmMax || M <= skinny_max)) {
         cdna2_small_bf16<YF32>(x, w, y, M, N, K, x_ld, y_ld, nt != 0, s);
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
@@ -644,11 +645,13 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
         return CDNA_NO(RAD_E_ALIGN);
 
 #if defined(RAD_CDNA2)
-    if (y_is_f32 && plain && M == 1 && K == kLmHeadB1K && x_pitch % 8 == 0 && y_pitch % 4 == 0 &&
+    static const int head_max = cdna2_bf16_row_limit("RADIANCE_CDNA2_LM_HEAD_MAX_ROWS", 1, 65535);
+    if (y_is_f32 && plain && M <= head_max && K == kLmHeadB1K && x_pitch % 8 == 0 && y_pitch % 4 == 0 &&
         cdna2_variant_enabled(Cdna2Variant::LmHeadB1)) {
         cdna2_launch_lm_head_b1(static_cast<const uint16_t*>(cdna_p(x)),
                                 static_cast<const uint16_t*>(cdna_p(w)),
-                                static_cast<float*>(cdna_p(y)), (int)N, (hipStream_t)(uintptr_t)s);
+                                static_cast<float*>(cdna_p(y)), (int)M, (int)N, x_pitch, y_pitch,
+                                (hipStream_t)(uintptr_t)s);
         return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
     }
 #endif
@@ -759,6 +762,17 @@ extern "C" int cdna_rad_logits_gemm_bf16(const RadArgs* a, RadStream s)
 
 extern "C" int cdna_rad_gemm_nt_bf16_tiled(const RadArgs* a, RadStream s)
 {
+#if defined(RAD_CDNA2)
+    const RadTensor* w = cdna_opt(a, 1);
+    const RadTensor* y = cdna_opt(a, 2);
+    if (w && w->dtype == RAD_BF16 && y && y->dtype == RAD_BF16) {
+        const int64_t n = cdna_geti_or(a, "N", cdna_dim(w, 0));
+        const int64_t k = cdna_geti_or(a, "K", cdna_dim(w, 1));
+        long long rows = 0;
+        if (cdna_rows_pitch(y, n, &rows) >= n && cdna2_wide_rowsplit(rows, n, k))
+            return cdna_rad_gemm_nt_bf16_m16(a, s);
+    }
+#endif
     CdnaGemmCfg c;
     cdna_cfg_gemm(a, &c);
     return rad_gemm_run(a, s, 0, "N", "K", c.impl);

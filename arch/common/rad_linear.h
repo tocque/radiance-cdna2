@@ -28,6 +28,8 @@
 #include "rad_ggml.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -196,7 +198,7 @@ inline rad_op decl_trunk_quant(RadBuilder* b, int64_t rows, int64_t n, const Act
  * four separate kernels already fill the device and the fused form, which recomputes each rotary
  * partner's normed value, is slightly slower. */
 inline int64_t qk_fuse_rows(const Geom& g) {
-    return g.max_tok < 64 ? g.max_tok : 64;
+    return std::min(g.max_tok, g.qk_fuse_max_rows);
 }
 
 /* The rope table's height. `rope_table` writes each position at its own row, so the table needs a
@@ -1035,6 +1037,22 @@ struct RowParts {
 /* ================================================================== one block-scaled linear */
 enum class PackedBf16Rows { Off = 0, All = 1, Batch = 2 };
 
+inline int packed_bf16_max_rows()
+{
+    static const int rows = [] {
+        constexpr int default_rows = 16;
+        constexpr int grid_rows = 16 * 65535;
+        const char* value = std::getenv("RADIANCE_CDNA2_PACKED_MAX_ROWS");
+        if (!value) return default_rows;
+        const char* end = value + std::strlen(value);
+        int limit = 0;
+        const auto parsed = std::from_chars(value, end, limit);
+        return parsed.ec == std::errc{} && parsed.ptr == end && limit >= 1 && limit <= grid_rows
+            ? limit : default_rows;
+    }();
+    return rows;
+}
+
 struct PackedBf16Tuning {
     PackedBf16Rows rows = PackedBf16Rows::Off;
     int split = 4, chains = 2;
@@ -1043,7 +1061,6 @@ struct PackedBf16Tuning {
 };
 
 struct LinearQ {
-    static constexpr int kPackedMaxRows = 16;
     rad_weight w = 0, ws = 0;
     rad_op     op = 0;
     int64_t    N = 0, K = 0;
@@ -1720,7 +1737,7 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         /* This is a second loadable view of the canonical source. A zero-copy alias would
          * force these two kernels to agree on the arrangement of the same bytes. */
         packed_first = std::max<int64_t>(lo, packed.rows == PackedBf16Rows::Batch ? packed.batch_min_rows : 1);
-        packed_last = std::min<int64_t>(hi, kPackedMaxRows);
+        packed_last = std::min<int64_t>(hi, packed_bf16_max_rows());
         if (op && packed.rows != PackedBf16Rows::Off && packed_first <= packed_last &&
             plain && g.act_dtype == RAD_BF16 && N % 16 == 0 && K % 32 == 0 && a_full_k == 0 &&
             rad_op_declared(b, "cdna2_weight_prefetch") &&

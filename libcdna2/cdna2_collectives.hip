@@ -45,18 +45,27 @@ constexpr char kKfdNodes[] = "/sys/class/kfd/kfd/topology/nodes";
 constexpr unsigned kPrefetchThreads = 128;
 constexpr size_t kPrefetchStride = 64;
 
+int hc_limit(const char* name, int fallback, int minimum)
+{
+    const char* value = std::getenv(name);
+    if (!value) return fallback;
+    const char* end = value + std::strlen(value);
+    int limit = 0;
+    const auto parsed = std::from_chars(value, end, limit);
+    return parsed.ec == std::errc{} && parsed.ptr == end && limit >= minimum ? limit : fallback;
+}
+
 int hc_gather_max_slots()
 {
-    static const int max_slots = [] {
-        const char* value = std::getenv("RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS");
-        if (!value) return kDecodeGatherSlots;
-        const char* end = value + std::strlen(value);
-        int slots = 0;
-        const auto parsed = std::from_chars(value, end, slots);
-        return parsed.ec == std::errc{} && parsed.ptr == end && slots >= kDecodeGatherSlots
-            ? slots : kDecodeGatherSlots;
-    }();
+    static const int max_slots = hc_limit("RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS",
+                                         kDecodeGatherSlots, kDecodeGatherSlots);
     return max_slots;
+}
+
+int hc_local_flags_max_rows()
+{
+    static const int max_rows = hc_limit("RADIANCE_CDNA2_HC_LOCAL_FLAGS_MAX_ROWS", 1, 0);
+    return max_rows;
 }
 
 __device__ __forceinline__ void prefetch_weight(const uint8_t* weight, size_t lines)
@@ -797,7 +806,7 @@ int launch_hc(const RadArgs* a, RadStream stream, const HcTile& h, const GatherI
     if (a->rank < 0 || a->rank >= group.world || a->world_size != group.world)
         return CDNA_NO(RAD_E_INVAL);
     const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
-    const bool local_flags = group.scalar_local_flags_available && h.rows == 1 &&
+    const bool local_flags = group.scalar_local_flags_available && h.rows <= hc_local_flags_max_rows() &&
                              h.cols == kLocalHcCols && h.hc == kLocalHcStreams &&
                              (!Gather || g.top_k <= kDecodeGatherTopK);
     if (group.double_buffered && group.world == 4) {
@@ -913,8 +922,9 @@ extern "C" int cdna2_rad_ar_hc_write(const RadArgs* a, RadStream stream)
     HcTile h{};
     const int rc = hc_tile(a, 0, h);
     if (rc != RAD_OK) return rc;
-    // The full TP2 declaration covers prefill. Use its ordinary kernels at tall heights.
-    if (h.rows > kDecodeWriteRows && cdna_contig(cdna_opt(a, 0)))
+    // Contiguous output also supports the standalone reduction at higher row counts.
+    static const int max_rows = hc_limit("RADIANCE_CDNA2_HC_WRITE_MAX_ROWS", kDecodeWriteRows, 0);
+    if (h.rows > max_rows && cdna_contig(cdna_opt(a, 0)))
         return reduce_then_write(a, stream, 0);
     return launch_hc<false>(a, stream, h, {});
 }

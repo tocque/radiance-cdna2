@@ -23,11 +23,15 @@ __device__ __forceinline__ uint4 cdna2_lm_head_load_weight(const uint16_t* weigh
     }
 }
 
-template <bool NT>
+template <bool NT, bool Tiled = false>
 __global__ void cdna2_lm_head_reuse_a_kernel(const uint16_t* __restrict__ a,
                                              const uint16_t* __restrict__ w, float* __restrict__ y,
-                                             int n, int groups, int tiles)
+                                             int n, int groups, int tiles, int64_t lda, int64_t ldy)
 {
+    if constexpr (Tiled) {
+        a += int64_t(blockIdx.y) * lda;
+        y += int64_t(blockIdx.y) * ldy;
+    }
     constexpr int lanes = 32;
     constexpr int k = 2048;
     constexpr int stride = lanes * 8;
@@ -69,12 +73,16 @@ __global__ void cdna2_lm_head_reuse_a_kernel(const uint16_t* __restrict__ a,
 }
 
 inline void cdna2_launch_lm_head_b1(const uint16_t* a, const uint16_t* w, float* y,
-                                   int n, hipStream_t stream)
+                                  int m, int n, int64_t lda, int64_t ldy, hipStream_t stream)
 {
     const int grid = (n + kLmHeadB1Columns - 1) / kLmHeadB1Columns;
     // The measured kernel uses runtime loop bounds with one tile per CTA.
-    CDNA_KLAUNCH(cdna2_lm_head_reuse_a_kernel<true>, dim3(grid), dim3(kLmHeadB1Threads), stream,
-                 a, w, y, n, 1, grid);
+    if (m == 1)
+        CDNA_KLAUNCH(cdna2_lm_head_reuse_a_kernel<true>, dim3(grid), dim3(kLmHeadB1Threads), stream,
+                     a, w, y, n, 1, grid, lda, ldy);
+    else
+        CDNA_KLAUNCH(CDNA_KNAME((cdna2_lm_head_reuse_a_kernel<true, true>)),
+                     dim3(grid, m), dim3(kLmHeadB1Threads), stream, a, w, y, n, 1, grid, lda, ldy);
 }
 
 }  // namespace

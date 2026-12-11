@@ -113,6 +113,22 @@ Above 256 slots the fused kernel uses its existing scratch inverse. The
 limits apply to both prefill and decode. Set the options before starting
 the server.
 
+### CDNA2 batch-size experiments
+
+Set these environment variables before loading the model. They expose
+alternate paths for benchmarking BF16 serving on a same-MI250 TP2 pair.
+
+| Variable prefixed with `RADIANCE_CDNA2_` | Path |
+| --- | --- |
+| `PACKED_MAX_ROWS` | Upper bound for packed projections and, with `PACKED_LM_HEAD=1`, the packed vocabulary head. The kernels tile M in groups of 16. |
+| `SKINNY_MAX_ROWS`, `ROWSPLIT_MAX_ROWS`, `LM_HEAD_MAX_ROWS` | Extend canonical BF16 skinny MFMA, narrow row-split GEMM, and the one-row vocabulary kernel tiled along M. |
+| `GDN_INPUT_AB_MAX_ROWS`, `GDN_DIRECT_MAX_ROWS` | Extend fused input plus a/b projection and direct recurrence. The recurrence uses independent single-token sequences. |
+| `ATTN_KV_FIRST_MAX_ROWS`, `QSA_DEFER_MAX_ROWS`, `QK_FUSE_MAX_ROWS` | Set the KV-first, deferred QSA key, and fused QK/RoPE row bounds. |
+| `MOE_SILU_MAX_ROWS`, `MOE_GEMV_MAX_ROWS` | Extend fused gate/up plus SwiGLU and ordinary routed GEMV independently. |
+| `HC_WRITE_MAX_ROWS`, `HC_LOCAL_FLAGS_MAX_ROWS` | Extend the fused residual write and on-package local-flag collective. |
+| `HC_DOWN_WAVE_MAX_ROWS`, `HC_UP_WAVE_MAX_ROWS` | Try row-wise Wave64 down and up projections for larger HC chunks. |
+| `HC_DOWN_SPLIT_SLICES=8\|16\|32`, `HC_NORM_SPLIT_BATCH=fused` | Compare a fixed split-K geometry and a fused RMSNorm with injection. |
+
 ### Experimental CDNA2 weight prefetch
 
 To prefetch the first 256 KiB of each GDN output projection on a second launch lane, set
@@ -122,6 +138,9 @@ To prefetch the first 256 KiB of each GDN output projection on a second launch l
 `RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS=16`. It adds prefetch workgroups to the per-head
 recurrence dispatch for single-row BF16 decode with speculation disabled. The fused dispatch
 takes precedence when both experiments are enabled and the fused path is eligible.
+For standalone prefetch, `RADIANCE_CDNA2_PREFETCH_GDN_MAX_ROWS` and
+`RADIANCE_CDNA2_PREFETCH_ATTN_MAX_ROWS` set the decode row bounds.
+`RADIANCE_CDNA2_PREFETCH_GDN_MAX_SEQS` sets the GDN sequence-count bound.
 
 In MI250 BF16 B1 decode with 128- and 1024-token prompts, the standalone and fused configurations
 improved TP2 throughput by 0.89% and 0.68%, respectively. TP4 showed no repeatable whole-model

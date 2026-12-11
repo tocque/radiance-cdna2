@@ -49,6 +49,7 @@
 
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
+#include "rad_cdna2_moe_limits.h"
 #include "rad_device.h"
 
 #include <cstdio>
@@ -1447,7 +1448,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 }
             }
             if (!adapted) {
-                gu_silu_rows = std::min<int64_t>(c.rows, 4);
+                const int max_rows = std::max(cdna2::kMoeDefaultGemvRows, cdna2::moe_silu_rows_override());
+                gu_silu_rows = std::min<int64_t>(c.rows, max_rows);
                 op_gu_silu = rw(b, rad_decl_op_optional(b, "moe_gemm_silu",
                                     RAD_PARAMS(RAD_RANGE("M", 1, gu_silu_rows),
                                                RAD_INT("N", gu * c.n_ff_exp), RAD_INT("K", g.n_embd),

@@ -824,8 +824,8 @@ extern "C" void cdna2_gdn_per_head_fini(void* opaque)
     delete instance;
 }
 
-int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStream stream,
-                                  const RadArgs* prefetch)
+int cdna_try_gdn_conv_recurrent_direct(const RadArgs* ca, const RadArgs* ra, RadStream stream,
+                                      const RadArgs* prefetch)
 {
     const int world = ra->world_size;
     if (world != 2 && world != 4) return RAD_E_UNSUPPORTED;
@@ -837,7 +837,7 @@ int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStre
     const RadTensor* w = cdna_opt(ca, 1);
     const RadTensor* cs = cdna_opt(ca, 3);
     const RadTensor* idx = cdna_opt(ca, 4);
-    if (!x || x->dtype != RAD_BF16 || x->rank != 2 || x->shape[0] != 1 ||
+    if (!x || x->dtype != RAD_BF16 || x->rank != 2 || x->shape[0] < 1 ||
         x->shape[1] != conv_dim || x->stride[1] != 1 ||
         x->stride[0] < conv_dim || x->stride[0] % 2 || !cdna_aligned(x->data, 4) ||
         !w || w->dtype != RAD_BF16 || !cdna_contig(w) ||
@@ -849,14 +849,14 @@ int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStre
         cs->shape[0] < 1 || cs->shape[0] > INT32_MAX ||
         cs->shape[1] != conv_dim || cs->shape[2] != 3 ||
         cs->stride[0] < 3 * conv_dim || cs->stride[1] != 3 || cs->stride[2] != 1 ||
-        (idx && (idx->dtype != RAD_I32 || idx->rank < 1 || idx->shape[0] < 1)))
+        (idx && (idx->dtype != RAD_I32 || idx->rank < 1 || idx->shape[0] < x->shape[0])))
         return RAD_E_UNSUPPORTED;
 
     GdnRuLaunch launch{};
     if (gdn_recurrent_params(ra, launch) != RAD_OK)
         return RAD_E_UNSUPPORTED;
     const GdnRuArgs& p = launch.p;
-    if (launch.sequences != 1 || launch.anc || launch.sdt || p.H != heads ||
+    if (launch.sequences != x->shape[0] || launch.anc || launch.sdt || p.H != heads ||
         p.grp != kGdnB1Group || p.nacc || p.ab_f32 || !p.z || !p.nw_f32 || p.oq)
         return RAD_E_UNSUPPORTED;
     const RadTensor* state = cdna_opt(ra, GRU_STATE);
@@ -870,9 +870,21 @@ int cdna_try_gdn_conv_recurrent_b1(const RadArgs* ca, const RadArgs* ra, RadStre
         (long)cs->stride[0], (unsigned)cs->shape[0], (unsigned)state->shape[0],
     };
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    const dim3 block(kTHR);
+    if (launch.sequences > 1) {
+        if ((idx && idx->stride[0] <= 0) || p.sidx_ld <= 0) return RAD_E_UNSUPPORTED;
+        const dim3 grid(groups, launch.sequences);
+        const long idx_pitch = idx ? idx->stride[0] : 0;
+        if (world == 4)
+            CDNA_KLAUNCH(gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 4>,
+                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences);
+        else
+            CDNA_KLAUNCH(gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 2>,
+                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences);
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
     auto* instance = static_cast<GdnPerHeadInstance*>(ra->instance);
     unsigned* arrivals = instance && instance->world == world ? instance->for_stream(stream) : nullptr;
-    const dim3 block(kTHR);
     if (arrivals) {
         if (prefetch) {
             const RadTensor* out_w = cdna_opt(prefetch, 18);

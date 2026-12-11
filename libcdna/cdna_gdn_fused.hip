@@ -1,6 +1,6 @@
 /* gdn_conv_recurrent_update for AMD CDNA. The regular path stages BF16 q, k and v in scratch
  * between the convolution and recurrence. CDNA2 uses a single launch for the Qwen4 TP2/TP4
- * single-token decode shape, where the rounded operands stay in LDS. */
+ * decode shape with one token per sequence, where the rounded operands stay in LDS. */
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -12,7 +12,7 @@
 #if defined(RAD_CDNA2)
 #include "cdna2_variants.h"
 
-int cdna_try_gdn_conv_recurrent_b1(const RadArgs*, const RadArgs*, RadStream, const RadArgs*);
+int cdna_try_gdn_conv_recurrent_direct(const RadArgs*, const RadArgs*, RadStream, const RadArgs*);
 #endif
 
 namespace {
@@ -86,9 +86,10 @@ static int gdn_conv_recurrent_update(const RadArgs* a, RadStream stream, [[maybe
     RadArgs ra = *a;
     ra.t = rt; ra.n_t = 16; ra.scratch = nullptr; ra.scratch_bytes = 0;
 #if defined(RAD_CDNA2)
-    // The resolved q_len can describe a whole dispatch band. T is the actual row count.
-    if (T == 1 && cdna2_variant_enabled(Cdna2Variant::GdnFusedB1)) {
-        const int rc = cdna_try_gdn_conv_recurrent_b1(&ca, &ra, stream, prefetch ? a : nullptr);
+    // For several sequences the caller declares an exact q_len of one.
+    const bool direct = T == 1 || (!prefetch && cdna_geti_or(a, "q_len", 0) == 1);
+    if (direct && cdna2_variant_enabled(Cdna2Variant::GdnFusedB1)) {
+        const int rc = cdna_try_gdn_conv_recurrent_direct(&ca, &ra, stream, prefetch ? a : nullptr);
         if (rc != RAD_E_UNSUPPORTED) return rc;
     }
 #endif

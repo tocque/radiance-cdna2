@@ -302,11 +302,11 @@ struct Model {
     rad_weight w_tok = 0, w_lm_head = 0, w_lm_head_packed = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
     rad_op op_gather_h = 0, op_gather = 0, op_logits = 0, op_logits_packed = 0;
-    static constexpr int64_t kPackedLogitsMaxRows = 16;
     int64_t packed_logits_min_rows = 2;
+    int64_t packed_logits_max_rows = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
-    bool   qsa_defer = false;
+    int64_t qsa_defer_rows = 0;
 
     /* ---- media (arch/common/rad_block_vit.h): the vision tower and the scatter of its rows over
      * the token embeddings, declared only when the container carries a tower and the deployment
@@ -684,10 +684,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       g.n_layer, interval,
                                       {"full_attention", "qwen_sparse_attention"}));
 
+    const bool cdna2 = rad_op_declared(b, "cdna2_weight_prefetch");
+    const auto row_env = [&](const char* name, int64_t fallback) {
+        return cdna2 ? std::min(g.max_tok, prefetch_env(name, fallback)) : fallback;
+    };
+    g.qk_fuse_max_rows = row_env("RADIANCE_CDNA2_QK_FUSE_MAX_ROWS", g.qk_fuse_max_rows);
+
     /* ---- the delta net. */
     {
         GdnQ::Config& gc = m.gcfg;
         gc.fuse_input_ab = true;
+        gc.input_ab_max_rows = row_env("RADIANCE_CDNA2_GDN_INPUT_AB_MAX_ROWS", gc.input_ab_max_rows);
+        gc.direct_recurrent_max_rows =
+            row_env("RADIANCE_CDNA2_GDN_DIRECT_MAX_ROWS", gc.direct_recurrent_max_rows);
         gc.packed_out = packed_projections;
         if (!ctx->weight_prefetch_off && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
             const auto positive_env = [](const char* name, int64_t fallback) {
@@ -1306,7 +1315,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.page));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.bpos));
             RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.nc));
-            m.qsa_defer = true;
+            m.qsa_defer_rows = row_env("RADIANCE_CDNA2_QSA_DEFER_MAX_ROWS", kPrefetchRows);
         }
         if (!m.qsaw.qk || !m.qsaw.q || !m.qsaw.stage || !m.qsaw.page ||
             !m.qsaw.bpos || !m.qsaw.nc || !m.qsaw.score || !m.qsaw.sel || !m.qsaw.nsel ||
@@ -1478,7 +1487,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * below must match step()'s issue order (read, block, write, ...). Declaring a connection out
      * of order would alias buffers live in the same step, silently corrupting the output.
      */
-    m.op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
+    if (qk_fuse_rows(g) > 0)
+        m.op_rope_cs = rw(b, decl_rotary(b, g, "rope_table",
                          RAD_PARAMS(RAD_RANGE("M", 1, qk_fuse_rows(g)),
                                     RAD_INT("rot", m.n_rot), RAD_F64("theta", g.theta),
                                     RAD_F64("scale", g.rope_scale), RAD_STR("dtype", "f32")),
@@ -1879,9 +1889,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * front of the routed down GEMM, so the card launches the small ones while the wide one is
      * still being placed. The same kernels on the same operands; only what a recorded pass
      * starts first changes. */
+    const int64_t kv_first_rows = row_env("RADIANCE_CDNA2_ATTN_KV_FIRST_MAX_ROWS", kPrefetchRows);
     {
         for (Layer& lay : m.layers) {
-            if (lay.full) lay.attn.kv_first_rows = kPrefetchRows;
+            if (lay.full) lay.attn.kv_first_rows = kv_first_rows;
             lay.mlp.sh_down_first_lo = kVerifyRows;
             lay.mlp.sh_down_first_hi = kPrefetchRows;
         }
@@ -1891,7 +1902,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
      * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
     if (g.world > 1 && !ctx->weight_prefetch_off) {
-        const bool cdna2 = rad_op_declared(b, "cdna2_weight_prefetch");
         const int64_t gdn_bytes = cdna2 ? prefetch_env("RADIANCE_CDNA2_PREFETCH_GDN_BYTES", 0) : 0;
         const int64_t attn_bytes = cdna2 ? prefetch_env("RADIANCE_CDNA2_PREFETCH_ATTN_BYTES", 0) : 0;
         const int64_t router_bytes = cdna2 ? prefetch_env("RADIANCE_CDNA2_PREFETCH_ROUTER_BYTES", 0) : 0;
@@ -1899,6 +1909,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t cdna2_blocks = configured_blocks > 0 && configured_blocks <= 1024
             ? configured_blocks : 16;
         const bool cdna2_lane1 = prefetch_env("RADIANCE_CDNA2_PREFETCH_LANE1", 0) == 1;
+        const int64_t gdn_rows = gdn_bytes > 0
+            ? row_env("RADIANCE_CDNA2_PREFETCH_GDN_MAX_ROWS", kPrefetchRows) : kPrefetchRows;
+        const int64_t gdn_seqs = gdn_bytes > 0
+            ? prefetch_env("RADIANCE_CDNA2_PREFETCH_GDN_MAX_SEQS", kGdnOutPrefetchSeqs)
+            : kGdnOutPrefetchSeqs;
+        const int64_t attn_rows = attn_bytes > 0
+            ? row_env("RADIANCE_CDNA2_PREFETCH_ATTN_MAX_ROWS", kPrefetchRows) : kPrefetchRows;
         auto weight_read = [&](rad_weight w, const char* site, int64_t bytes,
                                int64_t legacy_bytes) -> rad_op {
             if (!w) return 0;
@@ -1915,6 +1932,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
                                                       kPrefetchBlocksVerify);
                 lay.attn.pf_o_v_rows = kVerifyRows;
+                lay.attn.pf_o_max_rows = attn_rows;
                 lay.attn.pf_o_decode_only = attn_bytes > 0;
                 lay.attn.pf_o_lane1 = attn_bytes > 0 && cdna2_lane1;
                 continue;
@@ -1922,8 +1940,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.gdn.op_pf_out   = weight_read(lay.gdn.out.w, "gdn", gdn_bytes, kGdnOutPrefetchBytes);
             if (lay.gdn.out.op_packed && gdn_bytes > 0)
                 lay.gdn.op_pf_out_packed = weight_read(lay.gdn.out.w_packed, "gdn", gdn_bytes, 0);
-            lay.gdn.pf_out_rows = kPrefetchRows;
-            lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
+            lay.gdn.pf_out_rows = gdn_rows;
+            lay.gdn.pf_out_seqs = gdn_seqs;
             lay.gdn.pf_out_lane1 = gdn_bytes > 0 && cdna2_lane1;
             if (!gdn_bytes)
                 lay.gdn.op_pf_out_v = decl_prefetch(b, lay.gdn.out.w, kGdnOutPrefetchBytes,
@@ -1956,7 +1974,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* packed_head = std::getenv("RADIANCE_CDNA2_PACKED_LM_HEAD");
     if (packed_head && (!std::strcmp(packed_head, "1") || !std::strcmp(packed_head, "all"))) {
         m.packed_logits_min_rows = !std::strcmp(packed_head, "all") ? 1 : 2;
-        const int64_t hi = std::min(g.max_logit_rows, Model::kPackedLogitsMaxRows);
+        const int64_t hi = std::min<int64_t>(g.max_logit_rows, packed_bf16_max_rows());
         const char* source = nm.f("output.weight");
         RadEncoding enc{};
         if (hi >= m.packed_logits_min_rows && g.act_dtype == RAD_BF16 &&
@@ -1979,6 +1997,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      RAD_WEIGHTS(m.w_lm_head_packed)),
                                  {m.b_hout}, {m.b_logits});
             if (!m.op_logits_packed) return RAD_E_INVAL;
+            m.packed_logits_max_rows = hi;
         }
     }
 
@@ -2126,7 +2145,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * reads, which must precede the op. */
         m.mtp.attn.kv_block = 4;
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
-        m.mtp.attn.kv_first_rows = kPrefetchRows;
+        m.mtp.attn.kv_first_rows = kv_first_rows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;
         m.mtp.mlp.sh_down_first_hi = kPrefetchRows;
         if (m.qsaw.qk) {
@@ -2470,7 +2489,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
              * front, beside the attention's own, and the three launches behind it ride behind the
              * attention's (QsaSide) instead of holding its projections back in turn: -0.3% to
              * -0.8% a step on chain 3 with coupling at tp 2. */
-            if (m.qsa_defer && T <= kPrefetchRows && batch->phase == RAD_PHASE_DECODE &&
+            if (T <= m.qsa_defer_rows && batch->phase == RAD_PHASE_DECODE &&
                 l.qsa.deferrable(batch, use, qsa_first)) {
                 QsaSide sd{c, &l.qsa, batch};
                 const SideOps so{QsaSide::at, &sd};
@@ -2594,7 +2613,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     if (batch->n_out > 0) {
         const bool packed = m.op_logits_packed &&
-            batch->n_out >= m.packed_logits_min_rows && batch->n_out <= Model::kPackedLogitsMaxRows;
+            batch->n_out >= m.packed_logits_min_rows && batch->n_out <= m.packed_logits_max_rows;
         RAD_ISSUE_N(c, packed ? m.op_logits_packed : m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(packed ? m.w_lm_head_packed : m.w_lm_head),
                     brows(m.b_logits, batch->n_out));

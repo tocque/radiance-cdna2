@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <random>
@@ -82,11 +83,82 @@ void compare(const Device<T>& a, const Device<T>& b, const char* what, int step)
     }
 }
 
+void check_input_ab(const RadKernelInfo& fused, const RadKernelInfo& small_gemm, int rows)
+{
+    constexpr int n = 529;
+    const int ab_n = rows % 2 ? 16 : 32;
+    const int k = rows % 2 ? 520 : 2048;
+    const int lda = k + 8, ldy = n + 5, ldy_ab = ab_n + 3;
+    constexpr uint16_t sentinel = 0xA5A5;
+    std::mt19937 gen(19237);
+    std::uniform_real_distribution<float> sample(-0.5f, 0.5f);
+    auto bf16 = [&](size_t size) {
+        std::vector<uint16_t> values(size);
+        for (auto& value : values) value = rad_f32_to_bf16(sample(gen));
+        return values;
+    };
+    const auto a = bf16(rows * lda), w = bf16(n * k);
+    const Device<uint16_t> da(a), dw(w), dw_ab(bf16(ab_n * k));
+    const Device<uint16_t> y(std::vector<uint16_t>(rows * ldy, sentinel));
+    const std::vector<uint16_t> ab_init(rows * ldy_ab, sentinel);
+    const Device<uint16_t> y_ab(ab_init), ab_ref(ab_init);
+    const RadParam params[] = { RAD_INT("M", rows), RAD_INT("N", n), RAD_INT("K", k),
+                                RAD_INT("ab_n", ab_n), RAD_STR("dtype", "bf16") };
+    const RadTensor tensors[] = {
+        tens(da.p, RAD_BF16, {rows, k}, {lda, 1}), tens(dw.p, RAD_BF16, {n, k}),
+        tens(dw_ab.p, RAD_BF16, {ab_n, k}), tens(y.p, RAD_BF16, {rows, n}, {ldy, 1}),
+        tens(y_ab.p, RAD_BF16, {rows, ab_n}, {ldy_ab, 1}),
+    };
+    RadOpdDesc shape{};
+    check(fused.opd_shape && fused.opd_shape(params, std::size(params), 4, &shape) == RAD_OK &&
+          shape.dtype == RAD_BF16 && shape.rank == 2 && shape.shape[0] == rows && shape.shape[1] == ab_n,
+          "GDN input+a/b registered shape", rows);
+    RadArgs args{};
+    args.p = params; args.n_p = std::size(params);
+    args.t = tensors; args.n_t = std::size(tensors);
+    hipStream_t stream = nullptr;
+    hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create GDN projection stream");
+    check(fused.launch(&args, stream) == RAD_OK, "fused GDN input+a/b launch", rows);
+
+    for (int row = 0; row < rows; row += 16) {
+        const int take = std::min(16, rows - row);
+        const RadParam p[] = { RAD_INT("M", take), RAD_INT("N", ab_n), RAD_INT("K", k),
+                               RAD_STR("dtype", "bf16") };
+        const RadTensor t[] = {
+            tens(da.p + row * lda, RAD_BF16, {take, k}, {lda, 1}), tensors[2],
+            tens(ab_ref.p + row * ldy_ab, RAD_BF16, {take, ab_n}, {ldy_ab, 1}),
+        };
+        args.p = p; args.n_p = std::size(p);
+        args.t = t; args.n_t = std::size(t);
+        check(small_gemm.launch(&args, stream) == RAD_OK, "standalone GDN a/b launch", rows);
+    }
+    hipcheck(hipStreamSynchronize(stream), "finish GDN projection comparison");
+    compare(y_ab, ab_ref, "GDN a/b exact output and padding", rows);
+    const auto got = y.get();
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < n; ++col) {
+            double ref = 0.0;
+            for (int j = 0; j < k; ++j) {
+                const double x = rad_bf16_to_f32(a[row * lda + j]);
+                const double weight = rad_bf16_to_f32(w[col * k + j]);
+                ref += x * weight;
+            }
+            const double actual = rad_bf16_to_f32(got[row * ldy + col]);
+            check(std::fabs(actual - ref) <= 0.005 * std::max(1.0, std::fabs(ref)),
+                  "GDN main projection BF16 output", rows);
+        }
+        for (int col = n; col < ldy; ++col)
+            check(got[row * ldy + col] == sentinel, "GDN main projection output padding", rows);
+    }
+    hipcheck(hipStreamDestroy(stream), "destroy GDN projection stream");
+}
+
 void run(RadLaunchFn conv, const RadKernelInfo& recur, const RadKernelInfo& fused,
          int world, int heads, int rows, bool accepted_offsets, bool expect_fused,
          bool per_head, bool benchmark = false, std::barrier<>* peers = nullptr, unsigned seed = 19237)
 {
-    const bool graph = benchmark || peers;
+    const bool direct_batch = rows > 1 && expect_fused;
+    const bool graph = benchmark || peers || direct_batch;
     const int key_heads = heads / 2;
     const int key_width = key_heads * kDim, value_width = heads * kDim;
     const int width = 2 * key_width + value_width;
@@ -103,19 +175,38 @@ void run(RadLaunchFn conv, const RadKernelInfo& recur, const RadKernelInfo& fuse
         return values;
     };
     const int state_len = kConvWidth - 1 + (accepted_offsets ? 2 : 0);
-    const int state_cols = accepted_offsets ? 3 : 1;
+    const int state_cols = accepted_offsets ? 3 : direct_batch ? 2 : 1;
+    const int slots = std::max(kSlots, rows);
+    const int cv_idx_pitch = direct_batch ? 2 : 1;
+    const int x_pitch = width + (direct_batch ? 8 : 0);
+    const int ab_pitch = 2 * heads + (direct_batch ? 4 : 0);
+    const int z_pitch = value_width + (direct_batch ? 4 : 0);
+    const int o_pitch = value_width + (direct_batch ? 4 : 0);
     const int steps = benchmark ? kBenchLayers : (graph ? 6 : kSteps + (expect_fused ? 2 : 0));
     const int layers = graph ? steps : 1;
-    const Device<uint16_t> x(bf16(steps * rows * width)), w(bf16(width * kConvWidth));
-    const Device<uint16_t> ab(bf16(steps * rows * 2 * heads)), z(bf16(steps * rows * value_width));
+    const Device<uint16_t> x(bf16(steps * rows * x_pitch)), w(bf16(width * kConvWidth));
+    const Device<uint16_t> ab(bf16(steps * rows * ab_pitch)), z(bf16(steps * rows * z_pitch));
     const Device<float> alog(f32(heads)), dtb(f32(heads)), norm(f32(kDim));
     // Reverse convolution slots so they are different from the recurrence slots.
-    const Device<int32_t> ci({1, 0}), si({0, 1, 0}), cu({0, 1, 2}), accepted({1, 2, 3}), masked({-1});
-    const Device<int32_t> outside({kSlots});
+    std::vector<int32_t> cv_indices(rows * cv_idx_pitch, -1), st_indices(rows * state_cols, -1);
+    std::vector<int32_t> offsets(rows + 1, rows);
+    for (int i = 0; i < rows; ++i) {
+        offsets[i] = i;
+        cv_indices[i * cv_idx_pitch] = slots - 1 - i;
+        st_indices[i * state_cols] = i;
+    }
+    if (accepted_offsets) {
+        st_indices[1] = 1;
+        st_indices[2] = 0;
+    }
+    const Device<int32_t> ci(cv_indices), si(st_indices), cu(offsets), accepted({1, 2, 3});
+    cv_indices[(rows - 1) * cv_idx_pitch] = -1;
+    st_indices[(rows - 1) * state_cols] = -1;
+    const Device<int32_t> ci_masked(cv_indices), si_masked(st_indices), outside({slots});
     // Allocate a guard slot beyond each tensor descriptor and compare it along with the cache.
-    const size_t conv_pitch = (kSlots + 1) * width * state_len;
-    const size_t recur_pitch = (kSlots + 1) * heads * kDim * kDim;
-    const size_t output_pitch = rows * value_width;
+    const size_t conv_pitch = (slots + 1) * width * state_len;
+    const size_t recur_pitch = (slots + 1) * heads * kDim * kDim;
+    const size_t output_pitch = rows * o_pitch;
     const auto initial_conv = bf16(layers * conv_pitch);
     const auto initial_recur = f32(layers * recur_pitch);
     const Device<uint16_t> cv0(initial_conv), cv1(initial_conv);
@@ -125,7 +216,8 @@ void run(RadLaunchFn conv, const RadKernelInfo& recur, const RadKernelInfo& fuse
     const Device<uint16_t> out0{std::vector<uint16_t>(layers * output_pitch)};
     const Device<uint16_t> out1{std::vector<uint16_t>(layers * output_pitch)};
     const RadParam params[] = {
-        RAD_INT("q_len", 8), RAD_INT("head_k", kDim), RAD_INT("head_v", kDim),
+        RAD_INT("q_len", direct_batch ? 1 : 8), RAD_INT("max_batch_tokens", rows),
+        RAD_INT("head_k", kDim), RAD_INT("head_v", kDim),
         RAD_INT("conv_width", kConvWidth), RAD_INT("n_head_v", heads),
         RAD_STR("state_form", "per_candidate"), RAD_STR("act", "sigmoid"),
         rad_devtest::pf64("scale", 0.08838834764831845), rad_devtest::pf64("eps", 1.0e-6),
@@ -161,22 +253,23 @@ void run(RadLaunchFn conv, const RadKernelInfo& recur, const RadKernelInfo& fuse
         const auto& cv = reference ? cv0 : cv1;
         const auto& rc = reference ? rc0 : rc1;
         const auto& out = reference ? out0 : out1;
-        const RadTensor cv_cache = tens(cv.p + layer * conv_pitch, RAD_BF16, {kSlots, width, state_len});
-        const RadTensor state = tens(rc.p + layer * recur_pitch, RAD_F32, {kSlots, heads, kDim, kDim});
-        const RadTensor o = tens(out.p + layer * output_pitch, RAD_BF16, {rows, heads, kDim});
-        const RadTensor input = tens(x.p + step * rows * width, RAD_BF16, {rows, width});
-        auto* const ab_rows = ab.p + step * rows * 2 * heads;
-        const RadTensor a = tens(ab_rows, RAD_BF16, {rows, heads}, {2 * heads, 1});
-        const RadTensor b = tens(ab_rows + heads, RAD_BF16, {rows, heads}, {2 * heads, 1});
-        const RadTensor zg = tens(z.p + step * rows * value_width, RAD_BF16, {rows, value_width});
+        const RadTensor cv_cache = tens(cv.p + layer * conv_pitch, RAD_BF16, {slots, width, state_len});
+        const RadTensor state = tens(rc.p + layer * recur_pitch, RAD_F32, {slots, heads, kDim, kDim});
+        const RadTensor o = tens(out.p + layer * output_pitch, RAD_BF16, {rows, heads, kDim},
+                                 {o_pitch, kDim, 1});
+        const RadTensor input = tens(x.p + step * rows * x_pitch, RAD_BF16, {rows, width}, {x_pitch, 1});
+        auto* const ab_rows = ab.p + step * rows * ab_pitch;
+        const RadTensor a = tens(ab_rows, RAD_BF16, {rows, heads}, {ab_pitch, 1});
+        const RadTensor b = tens(ab_rows + heads, RAD_BF16, {rows, heads}, {ab_pitch, 1});
+        const RadTensor zg = tens(z.p + step * rows * z_pitch, RAD_BF16, {rows, value_width}, {z_pitch, 1});
         const RadTensor acc = accepted_offsets ? tens(accepted.p + step % 3, RAD_I32, {1}) : RadTensor{};
-        const bool check_padding = !benchmark && rows == 1 && !accepted_offsets;
+        const bool check_padding = !benchmark && !accepted_offsets && expect_fused;
         const int recur_pad = graph ? 2 : kSteps - 2;
         const int conv_pad = graph ? 4 : kSteps - 1;
-        const RadTensor cv_idx = tens(check_padding && step == conv_pad ? masked.p : ci.p,
-                                      RAD_I32, {rows});
+        const RadTensor cv_idx = tens(check_padding && step == conv_pad ? ci_masked.p : ci.p,
+                                      RAD_I32, {rows}, {cv_idx_pitch});
         const RadTensor rc_idx = tens(check_padding && (step == recur_pad || step == conv_pad)
-                                          ? masked.p : si.p,
+                                          ? si_masked.p : si.p,
                                       RAD_I32, {rows, state_cols});
         const bool conv_outside = !graph && step == kSteps;
         const bool recur_outside = !graph && step == kSteps + 1;
@@ -216,7 +309,7 @@ void run(RadLaunchFn conv, const RadKernelInfo& recur, const RadKernelInfo& fuse
             bench_graph(candidate, stream, world, per_head);
         } else {
             const auto reference = capture(stream, steps, 2 * steps, [&](int layer) { issue(layer, true); });
-            peers->arrive_and_wait();
+            if (peers) peers->arrive_and_wait();
             constexpr int replays = 12;
             for (int i = 0; i < replays; ++i) {
                 hipcheck(hipGraphLaunch(candidate, stream), "replay fused GDN");
@@ -225,7 +318,7 @@ void run(RadLaunchFn conv, const RadKernelInfo& recur, const RadKernelInfo& fuse
             hipcheck(hipStreamSynchronize(stream), "GDN replay sync");
             compare_step(replays);
             hipcheck(hipGraphExecDestroy(reference), "destroy split graph instance");
-            peers->arrive_and_wait();
+            if (peers) peers->arrive_and_wait();
         }
         hipcheck(hipGraphExecDestroy(candidate), "destroy fused graph instance");
     } else {
@@ -266,7 +359,7 @@ int main(int argc, char** argv)
     if (split) {
         check(setenv("RADIANCE_CDNA2_VARIANTS", "baseline", 1) == 0, "force split");
     } else if (grouped) {
-        check(setenv("RADIANCE_CDNA2_VARIANTS", "gdn-fused-b1", 1) == 0, "force grouped GDN");
+        check(setenv("RADIANCE_CDNA2_VARIANTS", "gdn-fused-b1,gdn-input-ab", 1) == 0, "force grouped GDN");
     } else {
         check(unsetenv("RADIANCE_CDNA2_VARIANTS") == 0, "use default variants");
     }
@@ -284,9 +377,16 @@ int main(int argc, char** argv)
     run(conv, *recur, *fused, 4, 8, 1, false, !split, per_head);
     run(conv, *recur, *fused, 2, 16, 1, false, !split, per_head);
     if (!split) {
+        const auto* input_ab = plugin.row("gdn_input_ab_bf16");
+        const auto* small_gemm = plugin.row("gemm_nt_bf16_m16");
+        check(input_ab && small_gemm, "lookup GDN fused input and standalone GEMM rows");
+        for (const int rows : {5, 16, 17, 64}) check_input_ab(*input_ab, *small_gemm, rows);
         run(conv, *recur, *fused, 4, 8, 1, true, false, per_head);
         run(conv, *recur, *fused, 4, 8, 2, false, false, per_head);
         run(conv, *recur, *fused, 2, 8, 1, false, false, per_head);
+        for (const int world : {2, 4})
+            for (const int rows : {2, 4, 8, 16})
+                run(conv, *recur, *fused, world, 32 / world, rows, false, true, per_head);
     }
     if (per_head) {
         for (const int world : {4, 2}) {

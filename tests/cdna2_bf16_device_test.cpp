@@ -162,7 +162,7 @@ void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, 
 
     const int lda = k + 8, ldy = n + 5;
     const Device<uint16_t> dw(packed);
-    for (int m : { 1, 2, 3, 4, 5, 8, 16 }) {
+    for (int m : { 1, 2, 3, 4, 5, 8, 16, 17, 32, 65 }) {
         const auto a = input((size_t)m * lda, 8411, 0x1p17f);
         const Device<uint16_t> da(a);
         const Device<T> dy(std::vector<T>((size_t)m * ldy + 16, sentinel));
@@ -304,6 +304,9 @@ void routed_silu(const KernelPlugin& plugin, hipStream_t stream, int m, int ne,
     const auto* project = plugin.row_or_throw("moe_gemm_bf16", "moe_gemm", true);
     const auto* act = plugin.row_or_throw("silu_mul_bf16", "silu_mul", true);
     const auto* op = plugin.row_or_throw("moe_gemm_silu_bf16", "moe_gemm_silu", true);
+    RadOpdDesc shape{};
+    CHECK(op->opd_shape && op->opd_shape(fused.p, fused.n_p, 4, &shape) == RAD_OK);
+    CHECK(shape.dtype == RAD_BF16 && shape.rank == 2 && shape.shape[0] == slots && shape.shape[1] == mid);
 
     const auto launch = [&](bool use_fused) {
         if (use_fused) CHECK(op->launch(&fused, stream) == RAD_OK);
@@ -531,12 +534,16 @@ int main(int argc, char** argv)
         if (silu_bench) {
             for (int live : { 0, 1, 2, 4, 8 }) routed_silu(plugin, stream, 1, 64, live, false, true);
             routed_silu(plugin, stream, 1, 128, 4, false, true);
+            for (int m : { 5, 8, 16, 32, 64, 128 })
+                routed_silu(plugin, stream, m, 128, 4, false, true);
         } else {
             routed_silu(plugin, stream, 1, 64, 0, false, false);
             routed_silu(plugin, stream, 1, 64, 1, false, false);
             routed_silu(plugin, stream, 2, 128, 4, true, false);
             routed_silu(plugin, stream, 3, 64, 2, false, false);
             routed_silu(plugin, stream, 4, 128, 8, false, false);
+            for (int m : { 5, 8, 16, 32, 64, 128, 257 })
+                routed_silu(plugin, stream, m, 128, 4, m == 5 || m == 257, false);
         }
         hipcheck(hipStreamDestroy(stream), "destroy stream");
         std::puts("CDNA2 routed BF16 SwiGLU matches split projection and activation byte for byte");
@@ -556,12 +563,14 @@ int main(int argc, char** argv)
     dense<uint16_t>(plugin, stream, 1, 512, 2048);
     dense<uint16_t>(plugin, stream, 1, 640, 2048);
     dense<uint16_t>(plugin, stream, 2, 512, 2048);
+    dense<uint16_t>(plugin, stream, 33, 640, 2048);
     dense<uint16_t>(plugin, stream, 4, 256, 2048);
     dense<uint16_t>(plugin, stream, 1, 2048, 256);
     dense<uint16_t>(plugin, stream, 4, 2048, 128);
     dense<float>(plugin, stream, 1, 124160, 2048);
     dense<float>(plugin, stream, 1, 62080, 2048);
     dense<float>(plugin, stream, 4, 513, 96, true);
+    dense<float>(plugin, stream, 17, 513, 2048);
     packed_dense(plugin, stream, 640, 2048, 4, 2, true, true);
     packed_dense(plugin, stream, 2048, 1024, 4, 2, true, false);
     packed_dense(plugin, stream, 2048, 128, 4, 1, false, false);
@@ -571,6 +580,7 @@ int main(int argc, char** argv)
     experts(plugin, stream, 1, 1024, 2048, 128, true, false, 3);
     experts(plugin, stream, 4, 2048, 512, 64, true, true, 8);
     experts(plugin, stream, 5, 2048, 512, 128, true, true, 5);
+    experts(plugin, stream, 64, 2048, 512, 128, true, true, 4);
     experts(plugin, stream, 1, 73, 24, 11, false, false, 0);
     experts(plugin, stream, 2, 73, 24, 11, false, true, 8);
     experts(plugin, stream, 17, 73, 24, 11, false, false, 8);

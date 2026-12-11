@@ -16,7 +16,8 @@ constexpr int kPairK = 2 * kPanelK;
 constexpr int kLaneValues = 8;
 constexpr int kPairValues = kWave * kLaneValues;
 constexpr int kSmallRows = 4;
-constexpr int kMaxRows = 16;
+constexpr int kTileM = 16;
+constexpr int kMaxGridRows = kTileM * 65535;
 constexpr char kPackedLayout[] = "cdna2.bf16.pair16";
 
 using WeightPair = uint32_t [[clang::ext_vector_type(4)]];
@@ -119,6 +120,12 @@ __global__ void __launch_bounds__(Split * kWave)
 packed_gemm(const uint16_t* __restrict__ a, const uint16_t* __restrict__ packed_w,
             Output* __restrict__ y, int m, int k, int64_t lda, int64_t ldy)
 {
+    if constexpr (MaxRows == kTileM) {
+        const int row_base = blockIdx.y * kTileM;
+        a += int64_t(row_base) * lda;
+        y += int64_t(row_base) * ldy;
+        m = min(m - row_base, kTileM);
+    }
     const int tid = threadIdx.x, lane = tid % kWave;
     const int rows4 = lane / kTileN, row_in = lane % kTileN;
     const int wave = tid / kWave;
@@ -214,7 +221,7 @@ template <int Split, int Chains, int MaxRows, typename Output>
 void launch_geometry(bool nt, bool banked, const uint16_t* a, const uint16_t* w, Output* y,
                      int m, int n, int k, int64_t lda, int64_t ldy, hipStream_t stream)
 {
-    const dim3 grid(n / kTileN), block(Split * kWave);
+    const dim3 grid(n / kTileN, (m + MaxRows - 1) / MaxRows), block(Split * kWave);
     const auto run = [&](auto streaming, auto banking) {
         CDNA_KLAUNCH(CDNA_KNAME((packed_gemm<Output, Split, Chains, decltype(streaming)::value,
                                             decltype(banking)::value, MaxRows>)),
@@ -372,7 +379,7 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
     const int64_t lda = cdna_rows_pitch(A, k, &ma);
     const int64_t ldy = cdna_rows_pitch(Y, n, &m);
     if (lda < k || lda % 8 != 0 || ldy < n || !cdna_contig(W)) return CDNA_NO(RAD_E_STRIDE);
-    if (m < 1 || m > kMaxRows || ma < m) return CDNA_NO(RAD_E_SHAPE);
+    if (m < 1 || m > kMaxGridRows || ma < m) return CDNA_NO(RAD_E_SHAPE);
     if (!cdna_aligned(A->data, 16) || !cdna_aligned(W->data, 16) || !cdna_aligned(Y->data, alignof(Output)))
         return CDNA_NO(RAD_E_ALIGN);
 
@@ -389,7 +396,7 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
                 nt, banked, x, w, y, int(m), int(n), int(k), lda, ldy, hip_stream);
         };
         if (m <= kSmallRows) run_rows(std::integral_constant<int, kSmallRows>{});
-        else run_rows(std::integral_constant<int, kMaxRows>{});
+        else run_rows(std::integral_constant<int, kTileM>{});
     };
     using Two = std::integral_constant<int, 2>;
     using Four = std::integral_constant<int, 4>;

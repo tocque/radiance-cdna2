@@ -25,6 +25,7 @@
 #include "cdna2_mfma.h"
 #include "cdna2_moe_gather.h"
 #include "cdna2_variants.h"
+#include "rad_cdna2_moe_limits.h"
 #endif
 
 namespace {
@@ -945,24 +946,34 @@ static int cdna_moe_gemm_bf16(const RadArgs* a, RadStream s)
     auto* indices = static_cast<const int32_t*>(sorted->data);
     auto* ranges = static_cast<const int32_t*>(offsets->data);
     if constexpr (Silu) {
-        if (slots % top_k != 0 || slots > top_k * 4) return CDNA_NO(RAD_E_SHAPE);
+        if (slots % top_k != 0 || slots > rad::cdna2::kMoeMaxGridY) return CDNA_NO(RAD_E_SHAPE);
         CDNA_KLAUNCH(moe_gemv_silu_bf16_kernel, dim3((y_width + 3) / 4, slots), dim3(4 * kWave),
                      (hipStream_t)s, src, w->data, indices, ranges, dst, (int)y_width, (int)k,
                      (int)experts, (int)top_k, rows, a_ld, w->stride[0], w->stride[1], y_ld);
-    } else if (slots <= top_k * 4) {
-        if (cdna2_variant_enabled(Cdna2Variant::Moe)) {
-            CDNA_KLAUNCH(moe_gemv_bf16_kernel<32>, dim3((n + 7) / 8, slots), dim3(4 * kWave), (hipStream_t)s,
-                         src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
-                         sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
-        } else {
-            CDNA_KLAUNCH(moe_gemv_bf16_kernel<kWave>, dim3((n + 3) / 4, slots), dim3(4 * kWave), (hipStream_t)s,
-                         src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
-                         sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
-        }
     } else {
-        CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(4 * kWave), (hipStream_t)s,
-                     src, w->data, indices, ranges, dst, (int)slots, (int)n, (int)k, (int)experts,
-                     (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+        static const int max_rows =
+            rad::cdna2::moe_gemv_rows_override("RADIANCE_CDNA2_MOE_GEMV_MAX_ROWS",
+                                              rad::cdna2::kMoeMaxGridY);
+        const bool half_wave = cdna2_variant_enabled(Cdna2Variant::Moe);
+        const int cols_per_block = half_wave ? 8 : 4;
+        const unsigned gemv_blocks = (n + cols_per_block - 1) / cols_per_block;
+        const bool expanded_gemv = slots <= top_k * max_rows && slots <= rad::cdna2::kMoeMaxGridY &&
+                                   (uint64_t)gemv_blocks * slots <= UINT32_MAX / (4 * kWave);
+        if (slots <= top_k * rad::cdna2::kMoeDefaultGemvRows || expanded_gemv) {
+            const dim3 grid(gemv_blocks, (unsigned)slots);
+            if (half_wave)
+                CDNA_KLAUNCH(moe_gemv_bf16_kernel<32>, grid, dim3(4 * kWave), (hipStream_t)s,
+                             src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
+                             sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+            else
+                CDNA_KLAUNCH(moe_gemv_bf16_kernel<kWave>, grid, dim3(4 * kWave), (hipStream_t)s,
+                             src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
+                             sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+        } else {
+            CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(4 * kWave), (hipStream_t)s,
+                         src, w->data, indices, ranges, dst, (int)slots, (int)n, (int)k, (int)experts,
+                         (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+        }
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
