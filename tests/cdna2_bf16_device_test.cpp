@@ -600,6 +600,7 @@ int main(int argc, char** argv)
     packed_dense<float>(plugin, stream, 640, 2048, 4, 2, true, true);
     // Qwen4 TP2 local QKVZ, Q/gate and attention output. Step 17 visits all 16 tile lanes.
     packed_dense(plugin, stream, 6144, 2048, 8, 2, false, true, 17);
+    packed_dense(plugin, stream, 2048, 2048, 4, 2, true, false, 17);
     packed_dense(plugin, stream, 4096, 2048, 2, 2, true, true, 17);
     packed_dense(plugin, stream, 2048, 2048, 2, 2, true, true, 17);
 

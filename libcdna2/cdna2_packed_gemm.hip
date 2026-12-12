@@ -115,11 +115,12 @@ __device__ __forceinline__ void schedule_boundary()
 #endif
 }
 
-template <typename Output, int Split, int Chains, bool NT, bool Banked, int MaxRows>
+template <typename Output, int Split, int Chains, bool NT, bool Banked, int MaxRows, int FixedK = 0>
 __global__ void __launch_bounds__(Split * kWave)
 packed_gemm(const uint16_t* __restrict__ a, const uint16_t* __restrict__ packed_w,
-            Output* __restrict__ y, int m, int k, int64_t lda, int64_t ldy)
+            Output* __restrict__ y, int m, int runtime_k, int64_t lda, int64_t ldy)
 {
+    const int k = FixedK ? FixedK : runtime_k;
     if constexpr (MaxRows == kTileM) {
         const int row_base = blockIdx.y * kTileM;
         a += int64_t(row_base) * lda;
@@ -213,6 +214,58 @@ packed_gemm(const uint16_t* __restrict__ a, const uint16_t* __restrict__ packed_
             const int64_t offset = index / kTileN * ldy + blockIdx.x * kTileN + index % kTileN;
             if constexpr (std::is_same_v<Output, float>) y[offset] = v;
             else y[offset] = f32_to_bf16(v);
+        }
+    }
+}
+
+// Keep both 16-row products in the same wave. They share the packed weight
+// loads, but retain the two independent accumulation chains of each product.
+// The split-K partials and the final sum are in the original order.
+template <int Split, bool NT>
+__global__ void __launch_bounds__(Split * kWave)
+packed_gemm_two_tiles(const uint16_t* __restrict__ a, const uint16_t* __restrict__ packed_w,
+                      uint16_t* __restrict__ y, int m, int64_t lda, int64_t ldy)
+{
+    static_assert(Split == 4 || Split == 8);
+    constexpr int pairs = 2048 / kPairK / Split;
+    constexpr int tile = kTileM * kTileN;
+    const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+    const int first = blockIdx.y * (2 * kTileM);
+    const int row_in = lane % kTileN, rows4 = lane / kTileN;
+    const auto* w = packed_w + int64_t(blockIdx.x) * (2048 * kTileN) +
+                    wave * pairs * kPairValues + lane * kLaneValues;
+
+    v4float chains[2][2]{};
+#pragma unroll
+    for (int i = 0; i < pairs; i += 2) {
+        const auto weights = load_weights<2, NT>(w + i * kPairValues);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int row = first + t * kTileM + row_in;
+            const auto* x = a + (row < m ? row : first) * lda + rows4 * 4;
+            const auto act = load_activation<2>(x + (wave * pairs + i) * kPairK);
+            accumulate(act, weights, chains[t]);
+        }
+    }
+
+    __shared__ float partial[2][Split][tile];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const auto sum = sum_chains<2>(chains[t]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            partial[t][wave][(4 * rows4 + i) * kTileN + row_in] = sum[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int offset = 0; offset < 2 * tile; offset += Split * kWave) {
+        const int index = offset + tid, row = first + index / kTileN;
+        if (row < m) {
+            const int t = index / tile, elem = index % tile;
+            float v = partial[t][0][elem];
+#pragma unroll
+            for (int s = 1; s < Split; ++s) v += partial[t][s][elem];
+            y[row * ldy + blockIdx.x * kTileN + row_in] = f32_to_bf16(v);
         }
     }
 }
@@ -403,7 +456,32 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
     using Four = std::integral_constant<int, 4>;
     using Eight = std::integral_constant<int, 8>;
     using One = std::integral_constant<int, 1>;
-    switch (geometry_for(a->p, a->n_p, a->p, a->n_p)) {
+    const auto shape = geometry_for(a->p, a->n_p, a->p, a->n_p);
+    if constexpr (std::is_same_v<Output, uint16_t>) {
+        // GDN QKVZ and output use different split counts and cache hints.
+        // The canonical/packed choice and any explicit tuning still take precedence.
+        if (k == 2048 && n == 6144 && m > kTileM && !nt && banked &&
+            shape == Geometry::split8_chains2) {
+            CDNA_KLAUNCH(CDNA_KNAME((packed_gemm_two_tiles<8, false>)),
+                         dim3(n / kTileN, (m + 31) / 32), dim3(8 * kWave), hip_stream,
+                         x, w, y, int(m), lda, ldy);
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+        if (k == 2048 && n == 2048 && m > kSmallRows && nt && !banked &&
+            shape == Geometry::split4_chains2) {
+            if (m > 64) {
+                CDNA_KLAUNCH(CDNA_KNAME((packed_gemm_two_tiles<4, true>)),
+                             dim3(n / kTileN, (m + 31) / 32), dim3(4 * kWave), hip_stream,
+                             x, w, y, int(m), lda, ldy);
+            } else {
+                CDNA_KLAUNCH(CDNA_KNAME((packed_gemm<uint16_t, 4, 2, true, false, kTileM, 2048>)),
+                             dim3(n / kTileN, (m + 15) / 16), dim3(4 * kWave), hip_stream,
+                             x, w, y, int(m), int(k), lda, ldy);
+            }
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+    }
+    switch (shape) {
         case Geometry::split2_chains1: run(Two{}, One{}); break;
         case Geometry::split2_chains2: run(Two{}, Two{}); break;
         case Geometry::split4_chains1: run(Four{}, One{}); break;
