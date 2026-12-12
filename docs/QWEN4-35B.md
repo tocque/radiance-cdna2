@@ -113,6 +113,27 @@ Above 256 slots the fused kernel uses its existing scratch inverse. The
 limits apply to both prefill and decode. Set the options before starting
 the server.
 
+### Exact BF16 AllReduce on MI250
+
+Double-buffered TP2 reductions use up to eight workgroups. Each workgroup
+owns the same 256-element stripes across steps, including the fused HC and
+gather paths. An aligned standalone reduction transfers eight BF16 values
+per lane when both the element count and the slot capacity are multiples
+of eight. Other layouts use scalar accesses with the same ownership. The
+two ranks can safely use different access widths during graph replay.
+
+For 2048 columns on one MI250, a HIP graph of 25 consecutive in-place
+reductions took 16.5, 24.5 and 99.9 microseconds per reduction at 16, 64
+and 512 rows, respectively. The previous 64-workgroup scalar kernel took
+81.2, 87.1 and 136.3 microseconds. These medians over 11 replays exclude
+expert computation and the HC write.
+
+For contiguous partials on buffered TP2, the default HC write fuses the
+reduction at one row and uses the standalone reduction followed by the HC
+write at two or more rows. To restore fusion through 16 rows, set
+`RADIANCE_CDNA2_HC_WRITE_MAX_ROWS=16`. Pitched partials still use the fused
+path. The separate MoE gather limit is unchanged.
+
 ### BF16 router and shared gate on CDNA2
 
 The default `moe` variant distributes token rows across workgroups. One Wave64

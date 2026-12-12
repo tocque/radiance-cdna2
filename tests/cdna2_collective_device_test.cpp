@@ -20,10 +20,12 @@ using rad_devtest::tens;
     if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } \
 } while (0)
 
-constexpr int kCols = 73, kRows = 137;
+constexpr int kCols = 73, kRows = 140;
 constexpr int kGatherCapacity = kRows * kCols, kReduceCapacity = kGatherCapacity * 2;
-constexpr std::array<int, 5> kElems{ kReduceCapacity, 267, 1, 16384, 17907 };
-constexpr std::array<int, kElems.size()> kRowsUsed{ 1, kRows, 23, 76, 3 };
+// An aligned slot with short and partial stripes interspersed between vector reductions.
+static_assert(kReduceCapacity % 8 == 0);
+constexpr std::array<int, 9> kElems{ kReduceCapacity, 267, 1, 16384, 17907, 2047, 2048, 2049, 16384 };
+constexpr std::array<int, kElems.size()> kRowsUsed{ 1, kRows, 23, 76, 3, 12, 6, 2, 1 };
 
 uint16_t bf16_input(int rank, int pass, int step, int i) {
     // The cancellation on odd elements distinguishes ascending order from pairwise summation.
@@ -64,6 +66,11 @@ void run_rank(int rank, int device, int world, const RadKernelInfo& reduce,
     const size_t rx_step = kReduceCapacity, gx_step = kRows * x_pitch, gy_step = kRows * y_pitch;
     std::vector<uint16_t> hr(kElems.size() * rx_step);
     std::vector<uint32_t> hg(kElems.size() * gx_step);
+    // The last reduction is vector-aligned on just one rank. Both ranks must
+    // publish each 256-element stripe under the same ticket regardless of alignment.
+    const auto input_start = [&](size_t step) {
+        return step * rx_step + (rank == 0 && step + 1 == kElems.size() ? 1 : 0);
+    };
     const Device<uint16_t> xr(hr), yr(hr);
     const Device<uint32_t> xg(hg), yg(std::vector<uint32_t>(kElems.size() * gy_step));
 
@@ -80,7 +87,7 @@ void run_rank(int rank, int device, int world, const RadKernelInfo& reduce,
     ranks.arrive_and_wait();
     hipcheck(hipStreamBeginCapture(queue, hipStreamCaptureModeThreadLocal), "begin capture");
     for (size_t step = 0; step < kElems.size(); ++step) {
-        const RadTensor rt[] = { tens(xr.p + step * rx_step, RAD_BF16, { kElems[step] }),
+        const RadTensor rt[] = { tens(xr.p + input_start(step), RAD_BF16, { kElems[step] }),
                                  tens(yr.p + step * rx_step, RAD_BF16, { kElems[step] }) };
         const RadTensor gt[] = {
             tens(xg.p + step * gx_step, RAD_U32, { kRowsUsed[step], kCols }, { x_pitch, 1 }),
@@ -98,7 +105,7 @@ void run_rank(int rank, int device, int world, const RadKernelInfo& reduce,
     for (int pass = 0; pass < 6; ++pass) {
         for (size_t step = 0; step < kElems.size(); ++step) {
             for (int i = 0; i < kElems[step]; ++i)
-                hr[step * rx_step + i] = bf16_input(rank, pass, step, i);
+                hr[input_start(step) + i] = bf16_input(rank, pass, step, i);
             for (int row = 0; row < kRowsUsed[step]; ++row)
                 for (int col = 0; col < kCols; ++col)
                     hg[step * gx_step + row * x_pitch + col] =
@@ -166,7 +173,7 @@ struct HcCase {
 };
 
 void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>& ranks) {
-    constexpr int n = 2048, hc = 4, top_k = 8, max_rows = 33;
+    constexpr int n = 2048, hc = 4, top_k = 8, max_rows = 64;
     constexpr int max_slots = max_rows * top_k;
     constexpr std::array cases{
         HcCase{1, HcInput::GatherBf16, true, true},
@@ -178,8 +185,19 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
         HcCase{33, HcInput::GatherBf16, false, true},
         HcCase{4, HcInput::GatherF32, true},
         HcCase{33, HcInput::GatherBf16, true, true},
+        HcCase{2, HcInput::Partial, false},
+        HcCase{3, HcInput::Partial, false},
+        HcCase{4, HcInput::Partial, false},
+        HcCase{5, HcInput::Partial, false},
+        HcCase{6, HcInput::Partial, false},
+        HcCase{7, HcInput::Partial, false},
+        HcCase{8, HcInput::Partial, false},
+        HcCase{16, HcInput::Partial, false},
         HcCase{16, HcInput::Partial, true},
         HcCase{33, HcInput::Partial, false},
+        HcCase{64, HcInput::Partial, false},
+        HcCase{1, HcInput::Partial, true},
+        HcCase{64, HcInput::Partial, true},
         HcCase{1, HcInput::Partial, false},
         HcCase{1, HcInput::GatherF32, true, false, 1},
         HcCase{1, HcInput::GatherBf16, false, true, 0, true},

@@ -31,6 +31,9 @@ namespace {
 
 constexpr int kMaxRanks = 4;
 constexpr int kBlocks = 64;
+// Each additional wave pays the cost of the system fence. Use the same smaller
+// set of ticket owners for every BF16 reduction sharing a buffered TP2 group.
+constexpr int kTp2ReduceBlocks = 8;
 constexpr int kThreads = 256;
 constexpr int kLocalGatherSlots = 256;
 constexpr int kDecodeWriteRows = 16;
@@ -322,6 +325,37 @@ __device__ uint16_t reduce_element(const Peers& peers, int world, size_t at)
     return f32_to_bf16(sum);
 }
 
+// A scalar CTA owns stripes of kThreads elements, repeated every kTp2ReduceBlocks
+// stripes. Each group of 32 lanes now transfers one such stripe in 128-bit vectors.
+// The owner of every element stays the same even if a peer uses the scalar HC
+// path, or the next replay changes shape, alignment or the number of active CTAs.
+__device__ __forceinline__ void tp2_reduce_vec(const Peers& peers, int rank, unsigned ticket,
+                                               const uint16_t* x, uint16_t* y, int n,
+                                               size_t stage_off)
+{
+    using Vec = uint16_t __attribute__((ext_vector_type(8)));
+    constexpr int lanes = kThreads / 8;
+    constexpr int stride = kTp2ReduceBlocks * kThreads * 8;
+    const int stripe = blockIdx.x + (threadIdx.x / lanes) * kTp2ReduceBlocks;
+    const int first = stripe * kThreads + (threadIdx.x % lanes) * 8;
+    auto* stage = static_cast<uint16_t*>(peers.rank[rank].staging) + stage_off;
+    for (int i = first; i < n; i += stride)
+        *reinterpret_cast<Vec*>(stage + i) = *reinterpret_cast<const Vec*>(x + i);
+    exchange_ticket<2>(peers, rank, ticket);
+
+    const auto* p0 = static_cast<const uint16_t*>(peers.rank[0].staging) + stage_off;
+    const auto* p1 = static_cast<const uint16_t*>(peers.rank[1].staging) + stage_off;
+    for (int i = first; i < n; i += stride) {
+        const Vec a = *reinterpret_cast<const Vec*>(p0 + i);
+        const Vec b = *reinterpret_cast<const Vec*>(p1 + i);
+        Vec result;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            result[j] = f32_to_bf16((0.0f + bf16_to_f32(a[j])) + bf16_to_f32(b[j]));
+        *reinterpret_cast<Vec*>(y + i) = result;
+    }
+}
+
 template <typename T, bool Reduce, int BufferedRanks = 0>
 __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
                            int64_t n, int64_t row, int64_t x_pitch, int64_t y_pitch,
@@ -334,9 +368,17 @@ __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
         ticket = next_ticket(peers, rank, shared_ticket);
         stage_off = (ticket & 1u) * slot_stride;
     }
+    if constexpr (Reduce && BufferedRanks == 2) {
+        // Buffered groups have at most 2 MiB per slot, so the vector loop fits in int.
+        if (n % 8 == 0 && slot_stride % 8 == 0 &&
+            ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15) == 0) {
+            tp2_reduce_vec(peers, rank, ticket, x, y, (int)n, stage_off);
+            return;
+        }
+    }
     T* stage = static_cast<T*>(peers.rank[rank].staging) + stage_off;
     const int64_t first = blockIdx.x * kThreads + threadIdx.x;
-    constexpr int stride = kBlocks * kThreads;
+    constexpr int stride = (Reduce && BufferedRanks == 2 ? kTp2ReduceBlocks : kBlocks) * kThreads;
     for (int64_t i = first; i < n; i += stride)
         stage[i] = x[Reduce ? i : (i / row) * x_pitch + i % row];
     if constexpr (BufferedRanks) {
@@ -460,7 +502,7 @@ __device__ __forceinline__ void hc_collective_body(const Peers& peers, int rank,
     auto* stage = static_cast<uint16_t*>(peers.rank[rank].staging) + stage_off;
     const int64_t count = (int64_t)h.rows * h.cols;
     const int64_t first = blockIdx.x * kThreads + threadIdx.x;
-    constexpr int stride = kBlocks * kThreads;
+    constexpr int stride = (BufferedRanks == 2 ? kTp2ReduceBlocks : kBlocks) * kThreads;
     for (int64_t i = first; i < count; i += stride) {
         const int row = i / h.cols;
         const int col = i % h.cols;
@@ -640,6 +682,17 @@ struct Group {
         return wait_for(lock, ready);
     }
 
+    bool buffered_tp2_bf16() const
+    {
+        return double_buffered && world == 2 && element_bytes == sizeof(uint16_t);
+    }
+
+    dim3 grid(int64_t n) const
+    {
+        const int blocks = buffered_tp2_bf16() ? kTp2ReduceBlocks : kBlocks;
+        return dim3((unsigned)std::min<int64_t>(blocks, (n + kThreads - 1) / kThreads));
+    }
+
     size_t two_shot_raw_stride() const
     {
         return std::min(bytes, kMaxTwoShotBytes) / element_bytes;
@@ -743,7 +796,7 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor& x, const RadTens
         return CDNA_NO(RAD_E_INVAL);
     if (!cdna_aligned(x.data, sizeof(T)) || !cdna_aligned(y.data, sizeof(T)))
         return CDNA_NO(RAD_E_ALIGN);
-    const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
+    const dim3 grid = group.grid(n);
     if constexpr (Reduce) {
         if (group.two_shot_available && n >= (int64_t)(kMinTwoShotBytes / sizeof(T)) &&
             (uint64_t)n <= group.two_shot_raw_stride()) {
@@ -805,7 +858,7 @@ int launch_hc(const RadArgs* a, RadStream stream, const HcTile& h, const GatherI
         return CDNA_NO(RAD_E_SHAPE);
     if (a->rank < 0 || a->rank >= group.world || a->world_size != group.world)
         return CDNA_NO(RAD_E_INVAL);
-    const dim3 grid((unsigned)std::min<int64_t>(kBlocks, (n + kThreads - 1) / kThreads));
+    const dim3 grid = group.grid(n);
     const bool local_flags = group.scalar_local_flags_available && h.rows <= hc_local_flags_max_rows() &&
                              h.cols == kLocalHcCols && h.hc == kLocalHcStreams &&
                              (!Gather || g.top_k <= kDecodeGatherTopK);
@@ -922,8 +975,12 @@ extern "C" int cdna2_rad_ar_hc_write(const RadArgs* a, RadStream stream)
     HcTile h{};
     const int rc = hc_tile(a, 0, h);
     if (rc != RAD_OK) return rc;
-    // Contiguous output also supports the standalone reduction at higher row counts.
-    static const int max_rows = hc_limit("RADIANCE_CDNA2_HC_WRITE_MAX_ROWS", kDecodeWriteRows, 0);
+    if (!a->instance) return CDNA_NO(RAD_E_STATE);
+    // On buffered TP2 the standalone vector reduction amortizes a separate HC
+    // write across token rows. One row still benefits from a single dispatch.
+    const Group& group = **static_cast<const std::shared_ptr<Group>*>(a->instance);
+    static const int configured = hc_limit("RADIANCE_CDNA2_HC_WRITE_MAX_ROWS", -1, 0);
+    const int max_rows = configured >= 0 ? configured : (group.buffered_tp2_bf16() ? 1 : kDecodeWriteRows);
     if (h.rows > max_rows && cdna_contig(cdna_opt(a, 0)))
         return reduce_then_write(a, stream, 0);
     return launch_hc<false>(a, stream, h, {});
