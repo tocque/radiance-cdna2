@@ -9,15 +9,8 @@
 // derives that EOS rule (a cummax over segment starts reduces to "once a shift falls back, every
 // deeper one does"); docs/OPS.md holds the operand contract.
 //
-// One thread a token, looping its heads. A token's heads share the shifted tokens, the EOS walk
-// and the `ngram - 1` hash mixes and differ only in the modulus, so a thread per head would redo
-// that work per head, and at decode (one token) would be partial waves either way. At prefill the
-// grid is thousands of tokens; at decode the kernel is negligible beside the gather that follows.
-//
-// `mixed % vocab_sizes[h]` is a 64-bit division by a runtime value (~70 cycles on this part),
-// sixteen per token. Magic-number division would need the architecture to compute a multiplier
-// and shift per head and pass them as a second weight; not worth it at this head count, but the
-// change to make if a model hashes at prefill width with many more heads.
+// Lanes assigned to the same token walk its history in the same order. Each handles
+// different head moduli, so independent 64-bit divisions can run in parallel.
 #include "gen_chain.h"
 
 #include <cstdint>
@@ -54,6 +47,7 @@ enum { kNgMaxShift = 8, kNgThreads = 256 };
     const int32_t* __restrict__ nacc, int32_t* __restrict__ ids, uint32_t heads,                \
     uint32_t ngram, uint32_t per, uint32_t W, long long eos, uint32_t ids_ld,                   \
     int32_t* __restrict__ ahead, uint32_t n_ahead, uint32_t ahead_ld
+template <int Lanes>
 __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 
     const uint32_t s   = blockIdx.y;
@@ -69,7 +63,8 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
     const uint32_t slen = eot - bos;
     const bool warm = !hini || hini[s] != 0;
     const long long o = nacc ? (long long)nacc[s] - 1 : 0;
-    const uint32_t lt = blockIdx.x * kNgThreads + threadIdx.x;   /* this thread's row, in-sequence */
+    static_assert(kNgThreads / Lanes >= kNgMaxShift);
+    const uint32_t lt = blockIdx.x * (kNgThreads / Lanes) + threadIdx.x / Lanes;
 
     /* The following prompt continues the last sequence: its tokens sit in `tok` after the step's,
      * so a row past the sequence's end hashes exactly as it will when the next step runs it, and
@@ -77,37 +72,21 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
     const uint32_t reach = slen + ((ahead && s + 1u == gridDim.y) ? n_ahead : 0u);
     if (lt < reach) {
         const uint32_t t = bos + lt;
-        /* The `ctx` committed ids before this sequence's first row. A cold slot's window is EOS,
-         * not its stale contents and not zero (a real token id). */
-        long long prev[kNgMaxShift];
-        for (uint32_t i = 0; i < ctx; ++i)
-            prev[i] = warm ? (long long)state[(long long)slot * W + o + i] : eos;
-
-        /* `p` indexes the history `prev ++ this sequence's rows`, so row `lt` sits at `ctx + lt`
-         * and every shift is in range without a bounds test. */
-        const uint32_t p = ctx + lt;
-        long long sh[kNgMaxShift];
-        sh[0] = (long long)tok[t];
-        bool cut = false;
+        int32_t* const row = lt < slen ? ids + (long long)t * ids_ld
+                                       : ahead + (long long)(lt - slen) * ahead_ld;
+        long long token = tok[t];
+        long long mixed = ng_wrap_mul(token, mult[0]);
         for (uint32_t k = 1; k < ngram; ++k) {
-            if (cut || sh[k - 1] == eos) { cut = true; sh[k] = eos; continue; }
-            const uint32_t q = p - k;
-            sh[k] = q < ctx ? prev[q] : (long long)tok[bos + (q - ctx)];
-        }
-
-        /* One mix per n-gram order, extended in place: the (b+2)-gram's mix is the (b+1)-gram's
-         * XOR one more term, as in the reference's inner loop. */
-        long long mixed = 0;
-        int blk = -1;
-        for (uint32_t k = 0; k < ngram; ++k) {
-            const long long term = ng_wrap_mul(sh[k], mult[k]);
-            mixed = k == 0 ? term : (mixed ^ term);
-            if (k == 0) continue;
-            ++blk;
-            int32_t* const row = lt < slen ? ids + (long long)t * ids_ld
-                                           : ahead + (long long)(lt - slen) * ahead_ld;
-            for (uint32_t j = 0; j < per; ++j) {
-                const uint32_t h = (uint32_t)blk * per + j;
+            /* Never read a slot after tile zero. Other tiles can run concurrently
+             * with the window update. Once a shift reaches EOS all older shifts
+             * contribute EOS too, including for cold slots. */
+            if (token != eos) {
+                if (k <= lt) token = tok[t - k];
+                else token = warm ? state[(long long)slot * W + o + ctx + lt - k] : eos;
+            }
+            mixed ^= ng_wrap_mul(token, mult[k]);
+            for (uint32_t j = threadIdx.x % Lanes; j < per; j += Lanes) {
+                const uint32_t h = (k - 1) * per + j;
                 row[h] = (int32_t)(ng_floor_mod(mixed, vsz[h]) + off[h]);
             }
         }
@@ -147,11 +126,11 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
  * chained form (r4d_chain.h). */
-template <class CH>
+template <class CH, int Lanes>
 __global__ __launch_bounds__(kNgThreads)
 void ngram_ids_kernel(NGRAM_IDS_PARAMS) {
     if (CH::on) gen_chain_wait();
-    ngram_ids_body(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld);
+    ngram_ids_body<Lanes>(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld);
     if (CH::on) gen_chain_done();
 }
 #undef NGRAM_IDS_PARAMS
@@ -309,10 +288,11 @@ extern "C" int gen_rad_ngram_ids(const RadArgs* a, RadStream stream) {
     /* (token tiles, sequences). Tiles are sized by the batch's total token count, an upper bound on
      * any one sequence's; a short sequence's extra blocks find their rows past its end. A
      * per-sequence count would mean reading `cu` on the host. */
-    const uint32_t tiles = (uint32_t)((T + A + kNgThreads - 1) / kNgThreads);
-#define GEN_NGI(CH_)                                                                             \
-    GEN_EMIT(stream, ngram_ids_kernel<CH_>, dim3(tiles, (uint32_t)N), dim3(kNgThreads),         \
-             0,                                                                                  \
+    const int lanes = per >= 16 ? 16 : per >= 8 ? 8 : per > 1 ? 4 : 1;
+    const int tile = kNgThreads / lanes;
+    const dim3 grid((uint32_t)((T + A + tile - 1) / tile), (uint32_t)N);
+#define GEN_NGI(CH_, L)                                                                          \
+    GEN_EMIT(stream, (ngram_ids_kernel<CH_, L>), grid, dim3(kNgThreads), 0,                      \
              (const int32_t*)gen_addr(tok), (int32_t*)gen_addr(st),                              \
              (const int32_t*)gen_addr(cu), (const long long*)gen_addr(mult),                     \
              (const long long*)gen_addr(vsz), (const long long*)gen_addr(off),                   \
@@ -323,8 +303,11 @@ extern "C" int gen_rad_ngram_ids(const RadArgs* a, RadStream stream) {
              (uint32_t)per, (uint32_t)W, eos, (uint32_t)ids_ld,                                  \
              A > 0 ? (int32_t*)gen_addr(ahd) : nullptr, (uint32_t)A,                             \
              (uint32_t)ahead_ld)
-    const int rc = gen_geti_or(a, "chain", 0) != 0 && T <= 64 ? GEN_NGI(r4dchain)
-                                                               : GEN_NGI(GenUnchained);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && T <= 64;
+#define GEN_NG_LANES(L) (chain ? GEN_NGI(r4dchain, L) : GEN_NGI(GenUnchained, L))
+    const int rc = lanes == 16 ? GEN_NG_LANES(16) : lanes == 8 ? GEN_NG_LANES(8)
+                 : lanes == 4 ? GEN_NG_LANES(4) : GEN_NG_LANES(1);
+#undef GEN_NG_LANES
 #undef GEN_NGI
     return rc;
 }

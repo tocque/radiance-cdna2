@@ -2883,6 +2883,7 @@ const RadBatch* Scheduler::step(int* status) {
     int32_t capped_at = -1;
     int64_t capped_full = 0;
 
+    bool verify_copies = false;
     /* The verify gate's view of the step: every decoding sequence's own row, before any drafts. */
     if (lookup_gate_on_) {
         gate_rows_ = 0;
@@ -2894,6 +2895,34 @@ const RadBatch* Scheduler::step(int* status) {
                 ++gate_rows_;
         }
         gate_tokens_ = (double)gate_rows_;
+
+        /* Crossing a kernel tile boundary can make the first extra row cost more
+         * than one sequence could earn. Price a batch of long copies together
+         * when they all fit. Probe without offering any drafts: the loop below
+         * still owns the offers, counters, context limits and KV allocation. */
+        if (gate_rows_ > 1 && gate_rows_ == (int64_t)running_.size() && waiting_.empty() &&
+            !cfg_.draft_suffix && debug_oracle_.empty() && span_slot < 0) {
+            int64_t extra = 0, matched = 0;
+            double gain = 0.0;
+            for (int32_t slot : running_) {
+                SchedReq& q = *reqs_[(size_t)slot];
+                const Request& r = *q.req;
+                if (q.exporting || q.n_draft || !r.may_speculate || kv_->has_runtime_window(r.id))
+                    break;
+                int32_t ids[RAD_SCHED_MAX_SPEC];
+                int match = 0;
+                const int cap = lookup_adapt_ ? draft_cap(q) : draft_.step_window();
+                const int n = lookup_into(q, cap, ids, &match, LookupGate::kLongMatch);
+                if (match < LookupGate::kLongMatch || gate_rows_ + extra + n > budget ||
+                    (ctx_limit_ > 0 && r.n_computed + 1 + n > ctx_limit_))
+                    break;
+                extra += n;
+                gain += lookup_.expect(q.look, LookupGate::class_of(match), n);
+                ++matched;
+            }
+            verify_copies = matched == gate_rows_ &&
+                            lookup_.pays(gain, (int)extra, gate_rows_, gate_tokens_);
+        }
     }
 
     /* ---------------------------------------------------------- running requests first */
@@ -2990,7 +3019,8 @@ const RadBatch* Scheduler::step(int* status) {
                     lookup_.offer(s.look, pos, s.draft, s.n_draft, match);
                     const double gain =
                         lookup_.expect(s.look, LookupGate::class_of(match), s.n_draft);
-                    if (lookup_.pays(gain, s.n_draft, gate_rows_, gate_tokens_)) {
+                    if ((verify_copies && match >= LookupGate::kLongMatch) ||
+                        lookup_.pays(gain, s.n_draft, gate_rows_, gate_tokens_)) {
                         gate_rows_ += s.n_draft;
                         gate_tokens_ += gain;
                     } else {
@@ -3962,6 +3992,9 @@ int Scheduler::commit(StepResult& res) {
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 r.output.push_back(t);
+                /* Count only positions that fit the request, including a cut verify's
+                 * accepted prefix. Draft statistics below describe the entire verify. */
+                ++step_decode_tok_;
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;
@@ -3985,7 +4018,6 @@ int Scheduler::commit(StepResult& res) {
                 ts.nb = (int64_t)r.output.size();
                 lookup_.advance(s.look, ts);
             }
-            step_decode_tok_ += 1 + a;
 
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);

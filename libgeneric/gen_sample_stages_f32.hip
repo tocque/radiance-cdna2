@@ -1068,6 +1068,40 @@ __device__ __forceinline__ void merge_topk_body(
         return;
     }
 
+    // Vocab-parallel greedy requests have top_k == 1. Reduce the same (logit,
+    // ~global ID) keys as the sort, including all slots and all vocabulary shards.
+    // A negative ID is padding. A live -infinity still competes by token ID.
+    if (sp[m].top_k == 1) {
+        unsigned long long best = 0;
+        for (uint32_t j = threadIdx.x; j < n_in; j += kTopkThreads) {
+            const uint32_t id = g[2 * j];
+            const float v = __builtin_bit_cast(float, g[2 * j + 1]);
+            const unsigned long long key = (int32_t)id < 0
+                ? 0ull : (((unsigned long long)fkey(v) << 32) | (unsigned long long)(~id));
+            if (key > best) best = key;
+        }
+        best = wave_max_u64(best);
+        // The dynamic scratch has pad entries, which may be fewer than kTopkWaves.
+        if (threadIdx.x % kWave == 0 && threadIdx.x < n_in)
+            shared_cand[threadIdx.x / kWave] = best;
+        __syncthreads();
+        if (threadIdx.x < kWave) {
+            static_assert(kTopkWaves == kWave, "one lane per sub-wave winner");
+            best = wave_max_u64(threadIdx.x * kWave < n_in ? shared_cand[threadIdx.x] : 0ull);
+            if (threadIdx.x == 0) {
+                const uint32_t key = (uint32_t)(best >> 32);
+                oi[0] = best ? (int32_t)~(uint32_t)best : -1;
+                ov[0] = best ? __builtin_bit_cast(float,
+                    (key & 0x80000000u) ? (key & 0x7fffffffu) : ~key) : -INFINITY;
+            }
+        }
+        for (uint32_t r = threadIdx.x + 1; r < n_cand; r += kTopkThreads) {
+            oi[r] = -1;
+            ov[r] = -INFINITY;
+        }
+        return;
+    }
+
     const bool     runs  = (n_cand & (n_cand - 1)) == 0 && pad == n_in;
     const uint32_t first = runs ? 2 * n_cand : 2;
     for (uint32_t j = threadIdx.x; j < pad; j += kTopkThreads) {

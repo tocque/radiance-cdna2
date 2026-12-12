@@ -5,26 +5,14 @@
 #include "cdna2_mfma.h"
 #include "cdna2_variants.h"
 #include "cdna_launch.h"
-#include <charconv>
-#include <cstring>
+#include "cdna2_row_limit.h"
 #include <type_traits>
 
 namespace {
 
-inline int cdna2_bf16_row_limit(const char* name, int default_rows, int max_rows)
-{
-    const char* value = std::getenv(name);
-    if (!value) return default_rows;
-    const char* end = value + std::strlen(value);
-    int rows = 0;
-    const auto parsed = std::from_chars(value, end, rows);
-    return parsed.ec == std::errc{} && parsed.ptr == end && rows >= 0 && rows <= max_rows
-        ? rows : default_rows;
-}
-
 inline bool cdna2_wide_rowsplit(int64_t m, int64_t n, int64_t k)
 {
-    static const int limit = cdna2_bf16_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
+    static const int limit = cdna2_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
     return m > 0 && m <= limit && (n < 512 || (k == 2048 && (n == 512 || n == 640)));
 }
 
@@ -106,14 +94,26 @@ __device__ __forceinline__ void cdna2_skinny_mfma_body(
     const int row = lane % 16;
     const int group = lane / 16;
     const int col = tile * (Waves * 16) + threadIdx.x / kWave * 16 + row;
+    // Invalid output rows and columns only affect discarded accumulators.
+    // Point them at valid inputs once so full K strips can load unconditionally.
+    const uint16_t* ar = a + (row < m ? row : 0) * lda;
+    const uint16_t* wc = w + (int64_t)(col < n ? col : 0) * k;
     v4float acc{};
-    for (int base = 0; base < k; base += 16) {
-        const int j = base + group * 4;
+#pragma unroll 4
+    for (int strip = 0; strip < k / 16; ++strip) {
+        const int j = strip * 16 + group * 4;
+        cdna2_bf16x4 af, wf;
+        __builtin_memcpy(&af, ar + j, sizeof(af));
+        __builtin_memcpy(&wf, wc + j, sizeof(wf));
+        acc = cdna2_mfma_bf16(af, wf, acc);
+    }
+    // K is a multiple of eight. Zero-fill the second half of a partial strip.
+    if (k % 16) {
         cdna2_bf16x4 af{}, wf{};
-        // K is a multiple of eight on both launch paths.
-        if (j < k) {
-            if (row < m) __builtin_memcpy(&af, a + row * lda + j, sizeof(af));
-            if (col < n) __builtin_memcpy(&wf, w + (int64_t)col * k + j, sizeof(wf));
+        if (group < 2) {
+            const int j = k - 8 + group * 4;
+            __builtin_memcpy(&af, ar + j, sizeof(af));
+            __builtin_memcpy(&wf, wc + j, sizeof(wf));
         }
         acc = cdna2_mfma_bf16(af, wf, acc);
     }

@@ -37,9 +37,9 @@
 //     receives every chunk's maximum, exactly where the row's top-R concentrates. Stage 2 therefore
 //     uses PT = 32 >= R: one lane can hold the entire answer, so it is exact for any distribution.
 //
-// RC is the only possible approximation, and the caller's choice. A chunk hands on its top-RC, so
-// the row's top-R survives unless more than RC of it falls in one chunk. RC=R is exact for any
-// data; a smaller RC shortens stage 1's chain at a risk that falls fast with the chunk count (at
+// RC controls how many candidates leave each chunk. With PT >= RC, RC=R is exact
+// for any data. With PT < RC a single lane may drop a winner before that merge.
+// A smaller RC shortens stage 1's chain at a risk that falls fast with the chunk count (at
 // R=32, RC=8 and 64 chunks it takes nine of the 32 in one sixty-fourth of the row). A caller that
 // rescores exactly then loses a candidate, not correctness.
 #include "gen_common.h"
@@ -333,39 +333,47 @@ __device__ __forceinline__ unsigned long long tk_key_f32(float v, unsigned id) {
 }
 
 // The body; the plain kernel and its chained form (gen_chain.h) wrap it below.
+template <int PT>
 __device__ __forceinline__ void gen_rowtopk_merge_body(
     const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int n) {
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
-  unsigned long long t[GEN_TOPK_PT2];
+  unsigned long long t[PT];
 #pragma unroll
-  for (int q = 0; q < GEN_TOPK_PT2; q++) t[q] = 0ull;
+  for (int q = 0; q < PT; q++) t[q] = 0ull;
 
   const float* const row = G + (size_t)m * n * 2;
   for (int i = lane; i < n; i += GEN_TOPK_WAVE) {
     int id;
     __builtin_memcpy(&id, row + (size_t)i * 2, sizeof(int));
     if (id < 0) continue;
-    tk_insert<GEN_TOPK_PT2>(t, tk_key_f32(row[(size_t)i * 2 + 1], (unsigned)id));
+    // Signed zeros tie by global ID. A nonnegative ID needs only 31 bits,
+    // leaving the low bit to restore the original sign of a winning zero.
+    const float value = row[(size_t)i * 2 + 1];
+    const unsigned negzero = __float_as_uint(value) == 0x80000000u;
+    tk_insert<PT>(t, tk_key_f32(negzero ? 0.f : value, ((unsigned)id << 1) | negzero));
   }
 
   for (int r = 0; r < R; r++) {
-    const unsigned long long w = tk_round<GEN_TOPK_PT2>(t);
+    const unsigned long long w = tk_round<PT>(t);
     if (lane == 0) {
-      OV[(size_t)m * R + r] = w ? tk_val(w) : -INFINITY;
-      OI[(size_t)m * R + r] = w ? tk_idx(w) : -1;
+      const unsigned tag = (unsigned)tk_idx(w);
+      OV[(size_t)m * R + r] = w ? (tag & 1 ? -0.f : tk_val(w)) : -INFINITY;
+      OI[(size_t)m * R + r] = w ? (int)(tag >> 1) : -1;
     }
   }
 }
+template <int PT>
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_merge_kernel(
     const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int n) {
-    gen_rowtopk_merge_body(G, OV, OI, R, n);
+    gen_rowtopk_merge_body<PT>(G, OV, OI, R, n);
 }
+template <int PT>
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void r4dchain_rowtopk_merge(
     const float* __restrict__ G, float* __restrict__ OV, int* __restrict__ OI, int R, int n) {
     gen_chain_wait_vec();
-    gen_rowtopk_merge_body(G, OV, OI, R, n);
+    gen_rowtopk_merge_body<PT>(G, OV, OI, R, n);
     gen_chain_done();
 }
 
@@ -472,11 +480,16 @@ extern "C" int gen_rad_rowtopk_merge(const RadArgs* a, RadStream s) {
     if (gen_numel(g) < M * W * R * 2) return GEN_NO(RAD_E_SHAPE);
     if (gen_numel(idx) < M * R || gen_numel(val) < M * R) return GEN_NO(RAD_E_SHAPE);
 
-    /* R <= PT2 makes the merge exact for any candidates (one lane can hold the whole answer). */
+    // A lane sees at most ceil(W*R/32) inputs, and needs no more than R.
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
-    return GEN_EMIT(s, (ch ? r4dchain_rowtopk_merge : gen_rowtopk_merge_kernel), dim3((unsigned)M),
-                    dim3(GEN_TOPK_WAVE), 0, (const float*)g->data, (float*)val->data,
-                    (int*)idx->data, (int)R, (int)(W * R));
+#define GEN_MERGE(PT)                                                                          \
+    GEN_EMIT(s, (ch ? r4dchain_rowtopk_merge<PT> : gen_rowtopk_merge_kernel<PT>),              \
+             dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0, (const float*)g->data,                 \
+             (float*)val->data, (int*)idx->data, (int)R, (int)(W * R))
+    const int rc = W * R <= GEN_TOPK_WAVE ? GEN_MERGE(1)
+                 : W * R <= 2 * GEN_TOPK_WAVE ? GEN_MERGE(2) : GEN_MERGE(GEN_TOPK_PT2);
+#undef GEN_MERGE
+    return rc;
 }
 
 
@@ -564,6 +577,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void gen_rowtopk_f32_
   }
 }
 
+template <int PT>
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
     const unsigned long long* __restrict__ P, const float* __restrict__ X, long long ld,
     float* __restrict__ OV, int* __restrict__ OI, float* __restrict__ OP, long long off, int R,
@@ -571,14 +585,14 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
-  unsigned long long t[GEN_TOPK_PT2];
+  unsigned long long t[PT];
 #pragma unroll
-  for (int q = 0; q < GEN_TOPK_PT2; q++) t[q] = 0ull;
+  for (int q = 0; q < PT; q++) t[q] = 0ull;
   const unsigned long long* const p = P + (size_t)m * n;
-  for (int i = lane; i < n; i += GEN_TOPK_WAVE) tk_insert<GEN_TOPK_PT2>(t, p[i]);
+  for (int i = lane; i < n; i += GEN_TOPK_WAVE) tk_insert<PT>(t, p[i]);
 
   for (int r = 0; r < R; r++) {
-    const unsigned long long w = tk_round<GEN_TOPK_PT2>(t);
+    const unsigned long long w = tk_round<PT>(t);
     if (lane == 0) {
       // A zero key is an empty slot (the row has fewer than R columns), libref's id -1.
       const int   col = w ? tk_idx(w) : -1;
@@ -658,10 +672,15 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
     rc = GEN_EMIT(stream, gen_rowtopk_f32_stage1_kernel<32>, g1, b1, 0, (const float*)x->data,
                   part, ld, (int)N, (int)R, nch, (int)GEN_TOPK_F32_CH);
   if (rc != RAD_OK) return rc;
-  return GEN_EMIT(stream, gen_rowtopk_f32_stage2_kernel, dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,
-                  (const unsigned long long*)part, (const float*)x->data, ld, (float*)val->data,
-                  (int*)idx->data, pairs ? (float*)pairs->data : (float*)nullptr, off, (int)R,
-                  nch * (int)R);
+  // Each lane may own every winner, so keep at least R entries per lane.
+#define GEN_F32_S2(PT)                                                                          \
+  GEN_EMIT(stream, gen_rowtopk_f32_stage2_kernel<PT>, dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,\
+           (const unsigned long long*)part, (const float*)x->data, ld, (float*)val->data,       \
+           (int*)idx->data, pairs ? (float*)pairs->data : (float*)nullptr, off, (int)R, nch * (int)R)
+  const int rc2 = R <= 4 ? GEN_F32_S2(4) : R <= 8 ? GEN_F32_S2(8)
+                : R <= 16 ? GEN_F32_S2(16) : GEN_F32_S2(GEN_TOPK_PT2);
+#undef GEN_F32_S2
+  return rc2;
 }
 
 // ============================================================== logit_rerank

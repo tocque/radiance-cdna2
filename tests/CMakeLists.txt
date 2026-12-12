@@ -364,6 +364,16 @@ foreach(t ${RAD_TESTS})
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
+    if(RAD_HIP_FOUND AND TARGET libcdna2 AND TARGET libgeneric AND TARGET libref)
+      add_dependencies(${n} libcdna2 libgeneric libref)
+      target_link_libraries(${n} PRIVATE Threads::Threads)
+      target_compile_definitions(${n} PRIVATE RAD_TEST_CDNA2_DRAFT=1)
+      add_test(NAME cdna2_dspark_device_test_card COMMAND ${n} --cdna2-tp2
+               $<TARGET_FILE:libcdna2> $<TARGET_FILE:libgeneric> $<TARGET_FILE:libref>)
+      set_tests_properties(cdna2_dspark_device_test_card PROPERTIES
+        LABELS gpu RUN_SERIAL TRUE SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
   elseif(n STREQUAL "attn_rel_device_test")
     # attn_paged_rel's libr4d rows against libref on the card (tests/attn_rel_device_test.cpp).
     if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
@@ -665,6 +675,10 @@ endif()
 # 6 to 17 s by build type and load, mostly libref's GEMMs and decode steps and the engine's own
 # startups, so labelled `e2e` and kept out of the fast tier; the host and full tiers run it.
 if(TARGET engine_e2e_test)
+  add_dependencies(engine_e2e_test lfm3_bf16 inkling2 qwen3asr_bf16)
+  if(TARGET spechub)
+    add_dependencies(engine_e2e_test spechub)
+  endif()
   set_tests_properties(engine_e2e_test PROPERTIES LABELS "e2e" TIMEOUT 300)
 endif()
 if(TARGET clef_decision_test)

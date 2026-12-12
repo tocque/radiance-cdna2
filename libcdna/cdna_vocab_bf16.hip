@@ -519,7 +519,7 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
     }
 
 #if defined(RAD_CDNA2)
-    static const int skinny_max = cdna2_bf16_row_limit("RADIANCE_CDNA2_SKINNY_MAX_ROWS", kSkinnyArmMax, 16 * 65535);
+    static const int skinny_max = cdna2_row_limit("RADIANCE_CDNA2_SKINNY_MAX_ROWS", kSkinnyArmMax, 16 * 65535);
     if (!wq && (M <= kSkinnyArmMax || M <= skinny_max)) {
         cdna2_small_bf16<YF32>(x, w, y, M, N, K, x_ld, y_ld, nt != 0, s);
         return hipGetLastError() == hipSuccess ? 0 : -4;
@@ -645,7 +645,7 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
         return CDNA_NO(RAD_E_ALIGN);
 
 #if defined(RAD_CDNA2)
-    static const int head_max = cdna2_bf16_row_limit("RADIANCE_CDNA2_LM_HEAD_MAX_ROWS", 1, 65535);
+    static const int head_max = cdna2_row_limit("RADIANCE_CDNA2_LM_HEAD_MAX_ROWS", 1, 65535);
     if (y_is_f32 && plain && M <= head_max && K == kLmHeadB1K && x_pitch % 8 == 0 && y_pitch % 4 == 0 &&
         cdna2_variant_enabled(Cdna2Variant::LmHeadB1)) {
         cdna2_launch_lm_head_b1(static_cast<const uint16_t*>(cdna_p(x)),

@@ -19415,6 +19415,25 @@ TEST(moe_cpu_tail_rejects_mixed_i8_gate_up_and_trellis_down) {
     }
 }
 
+TEST(qwen4exp_prompt_lookup_keeps_verify_rows_without_loading_bundled_heads) {
+    MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+    for (int rank : { 0, 1 }) {
+        for (int depth : { 1, 2, 3, 7 }) {
+            RadBuilder b;
+            auto ctx = qwen4exp_ctx(rank, 2, 64, 4, depth);
+            ctx.draft_head_off = 1;
+            REQUIRE_OK(qwen4exp_fp8::declare(&b, mk.meta(), &ctx));
+            const auto& m = qwen4exp_fp8::g_model[rank];
+            CHECK_EQ(m.g.max_spec, depth);
+            CHECK_EQ(m.g.max_logit_rows, 4 * (depth + 1));
+            CHECK_EQ(m.n_taps, 0);
+            CHECK(!m.op_tap && !m.b_dfsrc && !m.have_df && !m.have_mtp);
+            CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_NONE);
+            CHECK(!find_w(b, "dflash.draft_head.weight"));
+        }
+    }
+}
+
 TEST(qwen4exp_cdna2_dflash2_bf16_head_modes_keep_conversion_portable) {
     MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
     for (int rank : { 0, 1 }) {
