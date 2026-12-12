@@ -2237,6 +2237,59 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
     }
 }
 
+/* A single long sequence determines whether all ten layers score the batch. Keep the
+ * scheduler's rounded ceiling fixed, including on a return to the previous graph. */
+TEST(qwen4_moe_35b_a3b_qsa_tp2_b16_decode_crosses_the_first_dropped_block) {
+    auto meta = qwen4_moe_35b_a3b_meta();
+    meta.n_layers = 40;
+    for (int rank : {0, 1}) {
+        RadBuilder b;
+        b.kv_block = 4;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        declare_qwen4exp(b, meta, rank, 2, 64, 16, 0, 8192);
+        const auto& m = qwen4exp_fp8::g_model[rank];
+        REQUIRE_EQ(m.qsacfg.topk, 512);
+        REQUIRE_EQ(m.qsacfg.ratio, 4);
+        const auto k = kit(b, std::vector<int>(16, 1), {});
+        k->b.max_ctx_len = 3072;
+        k->table.resize(16 * 2048);
+        for (size_t i = 0; i < k->table.size(); ++i) k->table[i] = (int32_t)i;
+        for (auto& group : k->kv) {
+            group.block_table = k->table.data();
+            group.block_table_pitch = group.max_blocks = 2048;
+        }
+        std::vector<int32_t> ceiling(k->kv.size());
+        k->b.kv_used_max_h = ceiling.data();
+        const auto pass = [&](int visible) {
+            k->ctxl.back() = k->pos.back() = visible - 1;
+            k->used.back() = visible;
+            for (size_t i = 0; i < k->kv.size(); ++i)
+                ceiling[i] = k->kv[i].group == m.kv_full ? visible : 0;
+            auto ctx = step_qwen4exp(b, &k->b, rank, 2, true);
+            const int selected = visible >= 2052 ? 10 : 0;
+            CHECK_EQ(count_issued_op(b, ctx, "qsa_score"), selected);
+            CHECK_EQ(count_issued_op(b, ctx, "qsa_select"), selected);
+            CHECK_EQ(count_issued_op(b, ctx, "qsa_work") +
+                     count_issued_op(b, ctx, "qsa_work_bkey_tail"), 10);
+            int by_sel = 0, attention = 0;
+            for (const auto& issue : ctx.issues) {
+                const auto* op = b.op_of(issue.op);
+                if (!op || (op->op != "attn_paged" && op->op != "attn_paged_gate_quant")) continue;
+                ++attention;
+                const auto& table = issue.opd[2];
+                if (table.kind == RAD_OPK_BUF && table.handle == m.qsaw.sel) ++by_sel;
+                else CHECK(table.kind == RAD_OPK_RAW && table.raw == k->table.data());
+            }
+            CHECK_EQ(attention, 10);
+            CHECK_EQ(by_sel, selected);
+            return qwen4exp_fp8::pass_key(&ctx, &k->b, ceiling.data());
+        };
+        const uint64_t before = pass(2051), after = pass(2052);
+        CHECK(before && after && before != after);
+        CHECK_EQ(pass(2051), before);
+    }
+}
+
 TEST(qwen4_moe_35b_a3b_ep2_tp2_declares_paired_bf16_expert_shards) {
     RadModelMeta meta = qwen4_moe_35b_a3b_meta();
     const RadParam option = RAD_INT("bf16-expert-tp2", 1);
@@ -19498,6 +19551,96 @@ TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
         RadBuildCtx ctx = qwen4exp_ctx(0, 4, 64, 4, 7, 200000);
         CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }),
                  (int)RAD_E_INVAL);
+    }
+}
+
+/* Keep the K/V choice local: compare each step's other issues, including GDN a/b and
+ * the packed projection weights, against a fresh declaration with joint K/V disabled. */
+TEST(qwen4exp_cdna2_attn_kv_tp2_preserves_other_projections_and_falls_back) {
+    struct EnvGuard {
+        const char* name = "RADIANCE_CDNA2_ATTN_KV";
+        bool had = std::getenv(name) != nullptr;
+        std::string value = had ? std::getenv(name) : "";
+        ~EnvGuard() {
+            if (had) ::setenv(name, value.c_str(), 1);
+            else ::unsetenv(name);
+        }
+    } env;
+    const auto meta = qwen4_moe_35b_a3b_meta();
+    enum Mode { Disabled, Served, Default, Absent, Refused, LoraK, LoraV };
+    using Trace = std::vector<std::tuple<std::string, int64_t, int, std::vector<rad_weight>>>;
+    for (int rank : {0, 1}) {
+        std::vector<Trace> baseline;
+        for (Mode mode : {Disabled, Served, Default, Absent, Refused, LoraK, LoraV}) {
+            if (mode == Default) REQUIRE_EQ(::unsetenv(env.name), 0);
+            else REQUIRE_EQ(::setenv(env.name, mode == Disabled ? "0" : "1", 1), 0);
+            const bool enabled = mode == Served || mode == Default;
+            RadBuilder b;
+            b.kv_block = 4;
+            b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+            if (mode == Absent) b.undeclared.insert("attn_kv_proj");
+            if (mode == Refused) b.refuse.insert("attn_kv_proj");
+            if (mode == LoraK || mode == LoraV) b.lora_targets.insert(mode == LoraK ? "k_proj" : "v_proj");
+            auto build = qwen4exp_ctx(rank, 2, 897, 65, 3, 8192);
+            REQUIRE_OK(qwen4exp_fp8::declare(&b, &meta, &build));
+            const auto& layers = qwen4exp_fp8::g_model[rank].layers;
+            REQUIRE(layers.size() == 4 && layers[3].full);
+            const auto& a = layers[3].attn;
+            const auto& gdn = layers[0].gdn;
+            REQUIRE_EQ(a.op_kv_proj != 0, enabled);
+            if (enabled) {
+                const auto* op = b.op_of(a.op_kv_proj);
+                REQUIRE(op && op->optional && op->op == "attn_kv_proj");
+                CHECK_EQ(pint(op, "N"), 256);
+                CHECK_EQ(pint(op, "K"), 2048);
+                CHECK((op->w == std::vector<rad_weight>{a.kp.w, a.vp.w}));
+                CHECK((op->reads == std::vector<rad_buf>{a.w.h.x}));
+                CHECK((op->writes == std::vector<rad_buf>{a.w.k, a.w.v}));
+                CHECK_EQ(a.kv_proj_lo, 1);
+                CHECK_EQ(a.kv_proj_hi, 896);
+            }
+            size_t step = 0;
+            auto check = [&](const std::vector<int>& decode, const std::vector<int>& prefill) {
+                const auto k = kit(b, decode, prefill);
+                const auto ctx = step_qwen4exp(b, &k->b, rank, 2, true);
+                const int64_t m = k->b.n_tok;
+                const bool joint = enabled && m <= 896;
+                CHECK_EQ(count_issued_op(b, ctx, "attn_kv_proj"), joint ? 1 : 0);
+                CHECK_EQ(issue_index(ctx, a.kp.op) >= 0, !joint);
+                CHECK_EQ(issue_index(ctx, a.vp.op) >= 0, !joint);
+                if (joint) {
+                    const int at = issue_index(ctx, a.op_kv_proj);
+                    REQUIRE(at >= 0 && ctx.issues[at].opd.size() == 5);
+                    const auto& operands = ctx.issues[at].opd;
+                    CHECK_EQ(ctx.issues[at].n, m);
+                    CHECK_EQ(operands[0].handle, a.w.h.x);
+                    CHECK_EQ(operands[1].handle, a.kp.w);
+                    CHECK_EQ(operands[2].handle, a.vp.w);
+                    CHECK_EQ(operands[3].handle, a.w.k);
+                    CHECK_EQ(operands[4].handle, a.w.v);
+                    const int qg = issue_index(ctx, a.qg.uses_packed(m) ? a.qg.op_packed : a.qg.op);
+                    REQUIRE(qg >= 0);
+                    CHECK_EQ(at < qg, k->b.phase == RAD_PHASE_DECODE && m <= a.kv_first_rows);
+                    CHECK(at < issue_index(ctx, a.op_attn));
+                }
+                CHECK((issue_index(ctx, gdn.op_input_ab) >= 0) != (issue_index(ctx, gdn.op_ab) >= 0));
+                Trace trace;
+                for (const auto& i : ctx.issues) {
+                    if (i.op == a.kp.op || i.op == a.vp.op || i.op == a.op_kv_proj) continue;
+                    const auto* op = b.op_of(i.op);
+                    REQUIRE(op != nullptr);
+                    trace.emplace_back(op->op, i.n, i.lane, op->w);
+                }
+                if (mode == Disabled) baseline.push_back(std::move(trace));
+                else CHECK(baseline.at(step) == trace);
+                ++step;
+            };
+            for (int rows : {1, 4, 5, 8, 15, 16, 17, 18, 32, 33, 64, 65})
+                check(std::vector<int>(rows, 1), {});
+            check({4, 4, 4, 4}, {});
+            check({1, 1}, {15});
+            for (int rows : {16, 17, 128, 256, 512, 513, 895, 896, 897}) check({}, {rows});
+        }
     }
 }
 
