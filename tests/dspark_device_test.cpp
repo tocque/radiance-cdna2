@@ -360,6 +360,47 @@ void draft_rank(int rank, DraftRows k, std::barrier<>& gate) {
     hipcheck(hipStreamDestroy(stream));
 }
 
+// Compare with a stable full sort across the stage-two capacity boundaries.
+// Include incomplete chunks, ties spanning chunks, and more winners than columns.
+void topk_sizes(const RadKernelInfo& top) {
+    constexpr int m = 2, off = 513;
+    for (int n : {7, 1025, 4099}) {
+        std::vector<float> x(m * n);
+        for (int j = 0; j < n; ++j) {
+            x[j] = (j & 1) ? 0.f : -0.f;
+            x[n + j] = (float)((j * 41) % 101);
+        }
+        Device<float> dx(x);
+        for (int r : {1, 3, 4, 5, 8, 9, 16, 17, 32}) {
+            Device<int> di(std::vector<int>(m * r, -2));
+            Device<float> dv(std::vector<float>(m * r, 42.f));
+            const RadTensor tt[] = {t(dx.p, RAD_F32, {m, n}), t(di.p, RAD_I32, {m, r}),
+                                    t(dv.p, RAD_F32, {m, r})};
+            const RadParam tp[] = {pi("M", m), pi("N", n), pi("R", r), pi("vocab_off", off)};
+            RadArgs a{};
+            a.t = tt; a.n_t = std::size(tt); a.p = tp; a.n_p = std::size(tp);
+            a.scratch_bytes = top.scratch(&a);
+            check(a.scratch_bytes > 0, "candidate scratch");
+            Device<uint8_t> scratch(std::vector<uint8_t>(a.scratch_bytes));
+            a.scratch = scratch.p;
+            check(top.launch(&a, nullptr) == RAD_OK, "candidate launch");
+            const auto ids = di.get();
+            const auto scores = dv.get();
+            for (int i = 0; i < m; ++i) {
+                std::vector<int> order(n);
+                for (int j = 0; j < n; ++j) order[j] = j;
+                std::stable_sort(order.begin(), order.end(),
+                    [&](int u, int v) { return x[i*n+u] > x[i*n+v]; });
+                for (int j = 0; j < r; ++j) {
+                    const float want = j < n ? x[i*n + order[j]] : -INFINITY;
+                    check(ids[i*r+j] == (j < n ? order[j] + off : -1), "candidate id");
+                    check(!std::memcmp(&scores[i*r+j], &want, sizeof(float)), "candidate score");
+                }
+            }
+        }
+    }
+}
+
 // Simulate gathered TP2 rows, including empty shards and an all-padding row.
 // The sampler also sends top_k > 1 and already-greedy rows through the same grid.
 void sample_merge(Fn launch) {
@@ -424,6 +465,7 @@ int cdna2_tp2(char** argv) {
             markov(walk_f32, r, true);
         }
         near_tie(walk, walk_f32);
+        topk_sizes(*gen.row_or_throw("rowtopk_f32", "row_topk", true));
         sample_merge(gen.row_or_throw("sample_merge_topk_f32", "sample_merge_topk", true)->launch);
     }
 

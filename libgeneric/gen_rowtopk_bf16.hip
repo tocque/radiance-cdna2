@@ -564,6 +564,7 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE * GEN_TOPK_WPB) void gen_rowtopk_f32_
   }
 }
 
+template <int PT>
 __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
     const unsigned long long* __restrict__ P, const float* __restrict__ X, long long ld,
     float* __restrict__ OV, int* __restrict__ OI, float* __restrict__ OP, long long off, int R,
@@ -571,14 +572,14 @@ __global__ __launch_bounds__(GEN_TOPK_WAVE) void gen_rowtopk_f32_stage2_kernel(
   const int m = blockIdx.x;
   const int lane = threadIdx.x;
 
-  unsigned long long t[GEN_TOPK_PT2];
+  unsigned long long t[PT];
 #pragma unroll
-  for (int q = 0; q < GEN_TOPK_PT2; q++) t[q] = 0ull;
+  for (int q = 0; q < PT; q++) t[q] = 0ull;
   const unsigned long long* const p = P + (size_t)m * n;
-  for (int i = lane; i < n; i += GEN_TOPK_WAVE) tk_insert<GEN_TOPK_PT2>(t, p[i]);
+  for (int i = lane; i < n; i += GEN_TOPK_WAVE) tk_insert<PT>(t, p[i]);
 
   for (int r = 0; r < R; r++) {
-    const unsigned long long w = tk_round<GEN_TOPK_PT2>(t);
+    const unsigned long long w = tk_round<PT>(t);
     if (lane == 0) {
       // A zero key is an empty slot (the row has fewer than R columns), libref's id -1.
       const int   col = w ? tk_idx(w) : -1;
@@ -658,10 +659,15 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
     rc = GEN_EMIT(stream, gen_rowtopk_f32_stage1_kernel<32>, g1, b1, 0, (const float*)x->data,
                   part, ld, (int)N, (int)R, nch, (int)GEN_TOPK_F32_CH);
   if (rc != RAD_OK) return rc;
-  return GEN_EMIT(stream, gen_rowtopk_f32_stage2_kernel, dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,
-                  (const unsigned long long*)part, (const float*)x->data, ld, (float*)val->data,
-                  (int*)idx->data, pairs ? (float*)pairs->data : (float*)nullptr, off, (int)R,
-                  nch * (int)R);
+  // Each lane may own every winner, so keep at least R entries per lane.
+#define GEN_F32_S2(PT)                                                                          \
+  GEN_EMIT(stream, gen_rowtopk_f32_stage2_kernel<PT>, dim3((unsigned)M), dim3(GEN_TOPK_WAVE), 0,\
+           (const unsigned long long*)part, (const float*)x->data, ld, (float*)val->data,       \
+           (int*)idx->data, pairs ? (float*)pairs->data : (float*)nullptr, off, (int)R, nch * (int)R)
+  const int rc2 = R <= 4 ? GEN_F32_S2(4) : R <= 8 ? GEN_F32_S2(8)
+                : R <= 16 ? GEN_F32_S2(16) : GEN_F32_S2(GEN_TOPK_PT2);
+#undef GEN_F32_S2
+  return rc2;
 }
 
 // ============================================================== logit_rerank

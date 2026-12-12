@@ -144,13 +144,15 @@ void draft_i8(const KernelPlugin& plugin, hipStream_t stream)
 }
 
 // Hash against the committed token stream, independently of the device's rolling offsets.
-void ple_ids(const KernelPlugin& plugin, hipStream_t stream)
+void ple_history(const KernelPlugin& plugin, hipStream_t stream, int heads)
 {
     using Tokens = std::vector<int32_t>;
-    constexpr int eos = 248044, heads = 16, slots = 16, width = 2 + 3, ld = heads + 3;
+    constexpr int eos = 248044, slots = 16, width = 2 + 3;
+    const int ld = heads + 3;
     const std::vector<int64_t> mult{ 23703573157769LL, 20109073645365LL, 8052911324071LL };
-    const std::vector<int64_t> sizes{ 10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
+    std::vector<int64_t> sizes{ 10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
         10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339 };
+    sizes.resize(heads, 10000339);
     std::vector<int64_t> offsets(heads);
     std::exclusive_scan(sizes.begin(), sizes.end(), offsets.begin(), int64_t{0});
     const Device<int64_t> dm(mult), dv(sizes), dorigin(offsets);
@@ -230,6 +232,11 @@ void ple_ids(const KernelPlugin& plugin, hipStream_t stream)
     }
     step({ { 15, true, 0, { 42 } } }); // Recycle a warm slot for a new single-token prompt.
     step({ { 15, false, 1, { 0 } } });
+}
+
+void ple_ids(const KernelPlugin& plugin, hipStream_t stream)
+{
+    for (int heads : { 2, 4, 8, 14, 16, 18, 32, 34 }) ple_history(plugin, stream, heads);
 }
 
 template <typename T>
