@@ -48,18 +48,21 @@ int cdna2_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadO
     if (m <= 0 || (n != 128 && n != 256) || pi(p, n_p, "ratio", 0) != 4 ||
         ring < 4 || seqs <= 0 || work < seqs) return RAD_E_UNSUPPORTED;
     // Synthetic sequences have independent writable pages and tail slots.
-    const int64_t blocks = (m + seqs - 1) / seqs;
+    const int64_t span = 1 + (m - 1) / seqs;
+    const int64_t blocks = 1 + (span - 1) / 4;
+    auto pos = opd_idx(m, 0, span, -1, RAD_OPD_F_IDX_SEQ_POS);
+    pos.fill_chunk = seqs;
     const char* mode = cdna_pgets(p, n_p, "mode");
     const bool mc = mode && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope"));
     const RadOpdDesc list[] = {
         opd(RAD_BF16, m, n),
-        opd_idx(m, 0, blocks * 4),
+        pos,
         opd_idx(seqs + 1, 0, m + 1, -1, RAD_OPD_F_IDX_CU),
         opd(RAD_BF16, seqs, 1, ring, n),
         opd_idx(seqs, 1, seqs, -1, RAD_OPD_F_IDX_UNIQUE),
         opd_idx(seqs, blocks, blocks * seqs, -1, RAD_OPD_F_IDX_UNIQUE),
         opd(RAD_F32, n),
-        mc ? opd_idx(3, m, blocks * 4) : opd_none(),
+        mc ? opd_idx(3, m, span) : opd_none(),
         opd(RAD_I32, work),
         mc ? opd(RAD_I32, work, 3) : opd(RAD_I32, work),
         opd(RAD_I32, seqs),

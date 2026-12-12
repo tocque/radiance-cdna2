@@ -44,6 +44,11 @@ int rad_operand_shapes_hook(const RadKernelInfo* k, const Geometry& g, int n_opd
             case RAD_FILL_SAMPLE_PARAMS: o.fill = OpdShape::FillSampleParams; break;
             default:                     o.fill = OpdShape::FillNormal;       break;
         }
+        if (d.flags & RAD_OPD_F_IDX_SEQ_POS) {
+            if (!o.is_index || d.dtype != RAD_I32 || d.rank != 1 || d.shape[0] > INT32_MAX ||
+                d.fill_chunk < 1 || d.fill_chunk > INT32_MAX) return RAD_E_SHAPE;
+            o.fill = OpdShape::FillSeqPos;
+        }
         for (int64_t e : o.shape) if (e <= 0 && !o.absent) return RAD_E_SHAPE;
     }
     return RAD_OK;

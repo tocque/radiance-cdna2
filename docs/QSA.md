@@ -420,3 +420,11 @@ the rounded mean, and updates the existing block-key pages. It can park up to
 needed by a workgroup. Longer chunks finish with the separate tail store.
 Checkpoint cuts retain the separate operations. Set `RADIANCE_CDNA2_QSA_WPT=0`
 before loading the plugin to disable this fusion.
+
+For a synthetic prefill, the CDNA2 shape hook asks the benchmark to number
+positions from zero within each cumulative-length span. Independent random
+positions can make the kernel reject the span and skip all its block keys.
+A zero-based span of length L completes floor(L / 4) blocks. The card test
+checks the draw and counts valid output pages for even and uneven batches.
+Use matching tools for this benchmark. Only fixtures containing this new
+position rule require format v7. Existing v4 through v6 files still load.
