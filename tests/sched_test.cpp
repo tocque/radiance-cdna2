@@ -6530,6 +6530,36 @@ void lookup_fixture(Fixture& f, int depth) {
 }
 }  /* namespace */
 
+TEST(prompt_lookup_shares_a_step_cost_jump_only_across_copying_sequences) {
+    for (int mode : { 0, 1, 2 }) {
+        Fixture f;
+        lookup_fixture(f, 3);
+        CHECK_OK(f.start());
+        for (int i = 0; i < 4; ++i) {
+            if (mode == 1 && i == 3) f.submit(64); // a miss among copies
+            else f.submit_periodic(64, 128, 100, 8);
+        }
+        f.step_commit(100);
+        auto& gate = f.sch.lookup_gate();
+        for (int i = 0; i < 8; ++i) {
+            gate.step_time(4, 10);
+            gate.step_time(7, 20);
+            gate.step_time(16, mode == 2 ? 40 : 25);
+        }
+        // Charging the entire first jump to a single request rejects every copy.
+        CHECK(!gate.pays(2.4, 3, 4, 4));
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), (size_t)4);
+        for (const auto& e : f.sch.plan().e) {
+            CHECK_EQ(e.n_spec, mode == 0 ? 3 : 0);
+            if (e.n_spec) CHECK_EQ(e.draft[0], 101);
+        }
+        CHECK_OK(f.commit(101));
+        CHECK_EQ(gate.proposed(), mode == 1 ? 3 : 4);
+        CHECK_EQ(gate.held_count(), mode == 0 ? 0 : mode == 1 ? 3 : 4);
+    }
+}
+
 /* Prompt lookup alone, the gate on by default. Text that copies a stretch it has seen drafts at
  * once and keeps drafting while its drafts come true; text that only repeats bigrams it has seen,
  * whose proposals do not come true, is never verified, yet every proposal is still scored; and a
