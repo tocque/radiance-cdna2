@@ -197,6 +197,76 @@ void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, 
     }
 }
 
+// Shared gate/up and SwiGLU must reproduce both BF16 projection rounding points.
+// Use the ordinary packed weight and a separately materialized gate/up as the oracle.
+void packed_silu(const KernelPlugin& plugin, hipStream_t stream, int n)
+{
+    constexpr int k = 2048, max_rows = 129;
+    const int mid = n / 2;
+    const auto* row = plugin.row("gemm_nt_bf16_packed");
+    CHECK(row && row->relayout);
+    auto weight = input((size_t)n * k, 8719, 0x1p-21f);
+    const RadEncoding enc = rad_enc_plain(RAD_BF16);
+    const RadTensor plane = tens(weight.data(), RAD_BF16, { n, k });
+    const RadParam shape[] = { RAD_INT("N", n), RAD_INT("K", k) };
+    const int sel = 0;
+    std::vector<uint16_t> packed(weight.size());
+    CHECK(row->relayout(shape, 2, 1, &enc, &sel, &plane, 1, packed.data(),
+                        packed.size() * sizeof(uint16_t)) == RAD_OK);
+    const Device<uint16_t> dw(packed), dx(input((size_t)max_rows * (k + 8), 8951, 0x1p17f));
+    const RadTensor w = tens(dw.p, RAD_BF16, { n, k });
+    const auto* op = plugin.row("gemm_nt_bf16_packed_silu");
+    CHECK(op && op->launch && op->opd_shape);
+    RadParam desc[] = { RAD_INT("M", 2), RAD_INT("N", n), RAD_INT("K", k), RAD_STR("dtype", "bf16") };
+    RadOpdDesc y{};
+    CHECK(op->opd_shape(desc, 4, 2, &y) == RAD_OK);
+    CHECK(y.dtype == RAD_BF16 && y.rank == 2 && y.shape[0] == 2 && y.shape[1] == mid);
+    desc[1] = RAD_INT("N", n + 16);
+    CHECK(op->opd_shape(desc, 4, 2, &y) == RAD_E_UNSUPPORTED);
+    desc[1] = RAD_INT("N", n);
+    desc[3] = RAD_STR("dtype", "fp8a8");
+    CHECK(op->opd_shape(desc, 4, 2, &y) == RAD_E_UNSUPPORTED);
+    desc[3] = RAD_STR("dtype", "bf16");
+    const Device<uint16_t> pad(std::vector<uint16_t>(2 * mid));
+    // A size-one axis may carry an arbitrary stride. It is not a row pitch.
+    const RadTensor bad[] = { tens(dx.p, RAD_BF16, { 2, k }), w,
+                              tens(pad.p, RAD_BF16, { 2, 1, mid }, { mid, 8192, 1 }) };
+    RadArgs args{};
+    args.p = desc;
+    args.n_p = 4;
+    args.t = bad;
+    args.n_t = 3;
+    CHECK(op->launch(&args, stream) == RAD_E_SHAPE);
+    for (int m = 1; m <= max_rows; ++m) {
+        const int ldx = k + (m % 2 ? 8 : 0), ldy = mid + (m % 2 ? 5 : 0);
+        const Device<uint16_t> gu(std::vector<uint16_t>((size_t)m * n, kBf16Sentinel));
+        const Device<uint16_t> ref(std::vector<uint16_t>((size_t)m * mid, kBf16Sentinel));
+        // Leave a full spare tile to catch stores beyond the last partial tile.
+        const Device<uint16_t> out(std::vector<uint16_t>((size_t)(m + 16) * ldy, kBf16Sentinel));
+        const auto x = tens(dx.p, RAD_BF16, { m, k }, { ldx, 1 });
+        const auto gate_up = tens(gu.p, RAD_BF16, { m, n });
+        const auto params = { RAD_INT("M", m), RAD_INT("N", n), RAD_INT("K", k),
+                              RAD_INT("mfma_split", 8), RAD_INT("mfma_chains", 2),
+                              RAD_INT("nt", 0), RAD_INT("mfma_banked", 0), RAD_STR("dtype", "bf16") };
+        enqueue(plugin, "gemm_nt_bf16_packed", { x, w, gate_up }, params, stream);
+        run(plugin, "silu_mul_bf16", { gate_up, tens(ref.p, RAD_BF16, { m, mid }) },
+            { RAD_INT("M", m), RAD_INT("n", mid), RAD_STR("dtype", "bf16") }, stream, false);
+        run(plugin, "gemm_nt_bf16_packed_silu",
+            { x, w, tens(out.p, RAD_BF16, { m, mid }, { ldy, 1 }) },
+            { RAD_INT("M", m), RAD_INT("N", n), RAD_INT("K", k), RAD_STR("dtype", "bf16") },
+            stream, true);
+        const auto want = ref.get(), got = out.get();
+        CHECK(std::find(want.begin(), want.end(), kBf16Sentinel) == want.end());
+        for (int i = 0; i < m; ++i) {
+            const auto line = got.begin() + (size_t)i * ldy;
+            CHECK(std::equal(line, line + mid, want.begin() + (size_t)i * mid));
+            CHECK(std::all_of(line + mid, line + ldy, [](uint16_t x) { return x == kBf16Sentinel; }));
+        }
+        CHECK(std::all_of(got.begin() + (size_t)m * ldy, got.end(),
+                          [](uint16_t x) { return x == kBf16Sentinel; }));
+    }
+}
+
 struct Routing {
     std::vector<int32_t> sorted, offsets;
     explicit Routing(const std::vector<int32_t>& ids, int experts)
@@ -697,6 +767,8 @@ int main(int argc, char** argv)
                 routed_silu(plugin, stream, m, 128, 4, m == 5 || m == 257, false);
             for (int m : { 1, 4, 15, 16, 17, 32, 57, 58, 64, 65 })
                 routed_graph(plugin, stream, m, m == 15 || m == 58);
+            for (int n : { 256, 512, 640, 1024 }) packed_silu(plugin, stream, n);
+            std::puts("CDNA2 packed BF16 shared SwiGLU matches the split path byte for byte");
         }
         hipcheck(hipStreamDestroy(stream), "destroy stream");
         std::puts("CDNA2 routed BF16 SwiGLU matches split projection and activation byte for byte");
