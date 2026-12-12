@@ -12,6 +12,7 @@
 
 #include "arch_fakes.h"
 #include "plugin_loader.h"
+#include "rad_op_schemas.h"
 
 #include <array>
 #include <dlfcn.h>
@@ -3954,7 +3955,7 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
             RadBuildCtx c = build_ctx(rank, world);
             c.max_tok  = real_tok;
             c.max_mixed_tok = sh.mixed;
-            c.max_seqs = 8;
+            c.max_seqs = world == 2 ? 64 : 8;  /* GDN scratch bound shrinks from 512 to 256. */
             c.max_spec = 3;
             c.max_ctx  = 200000;
             RadBuilder full;
@@ -4023,14 +4024,19 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
                     const RecParam& a = full.ops[i].p[k];
                     const RecParam& q = small.ops[i].p[k];
                     if (a.kind == RAD_P_RANGE) continue;
-                    /* Capacities in libr4d's schema (RAD_PROLE_CAPACITY) may shrink: qsa_work
-                     * launches as wide as its `page` operand regardless of `work`, and
-                     * attn_paged_gate_quant by its block table's rows regardless of `max_seqs`. */
-                    const bool cap = ((full.ops[i].op == "qsa_work" ||
-                                       full.ops[i].op == "qsa_work_bkey_tail") &&
-                                      a.key == "work") ||
-                                     (full.ops[i].op == "attn_paged_gate_quant" &&
-                                      a.key == "max_seqs");
+                    /* Like Builder::decl_op, allow smaller capacity parameters only. */
+                    const RadOpSchema* sc = rad_op_schema_find(full.ops[i].op.c_str());
+                    bool cap = false;
+                    for (int j = 0; sc && j < sc->n_params; ++j) {
+                        if (a.key == sc->params[j].key)
+                            cap = sc->params[j].role == RAD_PROLE_CAPACITY;
+                    }
+                    if (world == 2 && full.ops[i].op == "gdn_conv_recurrent_update" &&
+                        a.key == "max_batch_tokens") {
+                        CHECK(cap);
+                        CHECK_EQ(a.ival, 512);
+                        CHECK_EQ(q.ival, 256);
+                    }
                     if (cap && q.ival <= a.ival) continue;
                     if (a.ival != q.ival || a.sval != q.sval || a.dval != q.dval) {
                         fprintf(stderr, "    op %zu '%s' param '%s': %lld at 2048, %lld at 256\n",
@@ -14877,9 +14883,9 @@ struct ArchCases {
             b->encs = { { "attn_qkv.", w4g }, { "attn_o.", w4g }, { "ffn_gate_up.", w4g },
                         { "ffn_down.", w4g } };
         };
-        /* The ops libref lacks that each still asks for, both two-rank fusions with no chain:
-         * qwen35_fp8's all-reduce norm (layer_fold assumes it at two ranks) and Flash-Next's
-         * all-reduce into the wide stream. */
+        /* qwen35_fp8 still assumes the fused all-reduce norm at two ranks. Flash-Next
+         * checks for ar_hc_write before declaring it and can use the unfused chain.
+         * The GDN fingerprints include max_batch_tokens, the Q/K/V staging capacity. */
         auto add = [&](const char* name, std::function<int(RadBuilder*)> d, StepFn step,
                        int max_spec, std::vector<std::string> pinned, uint64_t graph) {
             list.push_back({ name, std::move(d), step, max_spec, std::move(pinned), graph });
@@ -14889,13 +14895,13 @@ struct ArchCases {
             qwen35_bf16::step, 0, {}, 0xf82117051023e608ull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            qwen35_fp8::step, 3, {}, 0x958b83102809266bull);
+            qwen35_fp8::step, 3, {}, 0xef72677ca0d605f3ull);
         add("qwen35_fp8 + MTP, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
+            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x74dc548b75971e6cull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x82d39f5d719881aeull);
+            qwen35_fp8::step, 7, {}, 0x2135ea02f6e073eeull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
             qwen35_w8a8::step, 7, {}, 0x7186e626bf336bfdull);
@@ -14904,13 +14910,13 @@ struct ArchCases {
             nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xb2c30e733a7fb30full);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
-            qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
+            qwen35moe_fp8::step, 3, {}, 0xb01bf2d6ffb7bee0ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
+            qwen4exp_fp8::step, 3, {}, 0x44f481840ae5cdf8ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0xa0348bae0667b8e1ull);
+            nullptr, 3, {}, 0x13f3fb8f62020969ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14922,7 +14928,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x954951f918a6e97cull);
+            qwen4exp_fp8::step, 3, {}, 0x44f481840ae5cdf8ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -16333,15 +16339,15 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0xe821b4eb8f11bf4full, 0xf82671c90eebeaa0ull },
-        { "qwen4exp_fp8", 2, 0, 0xd33c4716b4e66579ull, 0x2eb67fcc4952049dull },
-        { "qwen4exp_fp8", 2, 1, 0x869d2933d359cd12ull, 0x60bdc7ce8738b29bull },
-        { "qwen4exp_fp8", 4, 0, 0xc95d2a19444d00efull, 0xbf0a79a2efce2af9ull },
-        { "qwen4exp_fp8", 4, 3, 0xbe2aaa5bda9a7945ull, 0xd6548131665ff679ull },
-        { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
-        { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
-        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
-        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0x4a597c66b5868eeeull },
+        { "qwen4exp_fp8", 1, 0, 0x960dbeb8a72868ebull, 0x844623be7294f22cull },
+        { "qwen4exp_fp8", 2, 0, 0x7e0c6df8f709f07dull, 0x6893e516be7d8371ull },
+        { "qwen4exp_fp8", 2, 1, 0x47343fa080c78022ull, 0x011d391f6dc732e7ull },
+        { "qwen4exp_fp8", 4, 0, 0x4b4a05b97c2ca853ull, 0x75e32f9ebcf8cee1ull },
+        { "qwen4exp_fp8", 4, 3, 0x0c1db26e9f81c38dull, 0x6476ceedb0449871ull },
+        { "qwen35_fp8", 1, 0, 0xaa85edba3a85ed66ull, 0x2fe775238325f669ull },
+        { "qwen35_fp8", 2, 1, 0x14ca72d54e353a13ull, 0x407a8a27c183611aull },
+        { "qwen35moe_fp8", 1, 0, 0x99769ce4fec03616ull, 0xd912943510511e3full },
+        { "qwen35moe_fp8", 2, 0, 0x2a263a9b796c786bull, 0x5db9495672cf7802ull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;

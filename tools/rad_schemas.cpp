@@ -35,13 +35,16 @@ const char* orole(int r) { return r == RAD_OPD_IN ? "in" : r == RAD_OPD_OUT ? "o
                                 : r == RAD_OPD_INOUT ? "inout"
                                 : r == RAD_OPD_WTAB ? "wtab" : "weight"; }
 
-std::string params_of(const RadOpSchema* s) {
+std::string params_of(const RadOpSchema* s, bool compare_roles = false) {
     std::string o;
     for (int i = 0; i < s->n_params; ++i) {
         if (i) o += ' ';
         o += s->params[i].key;
         o += ':';
         o += ptype(s->params[i].type);
+        // The loader also compares parameter roles. Keep single-plugin output stable for ops_doc.
+        if (compare_roles && s->params[i].role != RAD_PROLE_NONE)
+            o += "/role=" + std::to_string(s->params[i].role);
         if (s->params[i].required != RAD_REQUIRED) { o += '/'; o += preq(s->params[i].required); }
     }
     return o;
@@ -134,7 +137,7 @@ int main(int argc, char** argv) {
 
         std::vector<std::pair<std::string, std::string>> desc;   /* (params, operands) */
         for (auto* p : have)
-            desc.emplace_back(params_of(p->ops.at(op)), operands_of(p->ops.at(op)));
+            desc.emplace_back(params_of(p->ops.at(op), true), operands_of(p->ops.at(op)));
         bool differs = false;
         for (const auto& d : desc) differs = differs || d != desc[0];
         if (!differs) continue;
