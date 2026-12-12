@@ -400,8 +400,8 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
 }
 
 /* The DFlash2 drafter: its geometry, KV group, buffers and block. qwen35_fp8's declare_dflash2,
- * reading the same `draft.` keys; only the trunk side differs (the taps are the wide stream's
- * sub-stream means, see Model::op_tap, and the candidate head can reuse the trunk's BF16 rows).
+ * reading the same `draft.` keys; only the trunk side differs (the taps are normalized HC reads,
+ * see Model::op_tap, and the candidate head can reuse the trunk's BF16 rows).
  *
  * Nothing is defaulted quietly: a `draft.` config that does not describe a drafter this engine
  * implements is refused by name, because a silently ignored scale factor would only lower
@@ -592,8 +592,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
-                "ffn %lld, %s attention with a %lld-token window, %d tap(s) of the wide stream's "
-                "sub-stream mean; one forward proposes %lld tokens through the candidate selector",
+                "ffn %lld, %s attention with a %lld-token window, %d normalized HC tap(s), "
+                "one forward proposes %lld tokens through the candidate selector",
              (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
@@ -1442,10 +1442,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_hout   = decl_b(b, nm.f("hout"),   g.act_dtype, {g.max_logit_rows, g.n_embd});
 
     /* The DFlash2 taps (Model::op_tap), only when the container carries the drafter and the
-     * deployment speculates. Declared here, ahead of every layer's ops, as qwen35_fp8 does:
+     * deployment uses its head. Prompt lookup alone still needs max_spec for verification.
+     * Declared here, ahead of every layer's ops, as qwen35_fp8 does:
      * declaration order is the planner's liveness, and `dflash_src` must outlive the whole trunk
      * step up to the drafter's context pass, which reads it. */
-    if (ctx->max_spec > 0) {
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "DFlash")) {
             m.n_taps = parse_layer_ids(
@@ -2237,8 +2238,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rad_note(b, "MTP head: one gated-attention layer with %lld routed experts over the wide "
                     "stream, %d serial draft round(s)", (long long)m.moecfg.n_expert_all, ctx->max_spec);
     } else if (nextn > 0 && m.n_taps == 0) {
-        rad_note(b, "the checkpoint's `mtp.` head is not loaded: this deployment does not "
-                    "speculate");
+        rad_note(b, "this deployment leaves the checkpoint's `mtp.` head unloaded");
     }
 
     /* ---- the DFlash2 drafter, after op_logits like the MTP head and for the same reason, at

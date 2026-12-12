@@ -40,14 +40,15 @@ struct OpdShape {
     bool                 idx_prefix = false;
     /* A token history whose rows repeat themselves (RAD_OPD_F_IDX_HISTORY). */
     bool                 idx_history = false;
-    /* Value domain of a non-index operand when normals fall outside it. `beta` is a sigmoid
+    /* Value domain of an operand when standard draws fall outside it. `beta` is a sigmoid
      * output in (0, 1); `g` is an intra-chunk cumulative sum of log-decays, non-increasing and
      * non-positive, so every GDN decay factor e^{g_i - g_j} (j <= i) is <= 1. With normals the
      * oracle overflows. fill_chunk is the chunk width where the cumsum resets (RAD_GDN_CHUNK).
      * FillSampleParams writes sampler rows (RAD_FILL_SAMPLE_PARAMS); for it fill_chunk is the
-     * history width and idx_max the bitmask's row count. */
+     * history width and idx_max the bitmask's row count. FillSeqPos numbers rows from zero
+     * within each of fill_chunk sequences, split as for idx_cu. */
     enum Fill { FillNormal = 0, FillSigmoid, FillGateCumsum, FillTriLower, FillUnitRow,
-                FillSampleParams };
+                FillSampleParams, FillSeqPos };
     int                  fill = FillNormal;
     int64_t              fill_chunk = 0;
     /* An optional operand this case does not pass; it is a null RadTensor (rad_abi.h), and the

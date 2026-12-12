@@ -39,6 +39,9 @@
 #include "cdna_args.h"
 #include "cdna_launch.h"
 #include "rad_planes.h"
+#if defined(RAD_CDNA2)
+#include "cdna2_row_limit.h"
+#endif
 
 namespace {
 
@@ -1974,6 +1977,10 @@ int parse_bscale(const RadTensor* bscale, long long N, long long K, long long gr
     return RAD_OK;
 }
 
+#if defined(RAD_CDNA2)
+#include "cdna2_i8a8.h"
+#endif
+
 }  // namespace
 
 /* ============================================================================ RadLaunchFn shims */
@@ -2002,6 +2009,10 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_m16(const RadArgs* a, RadStream stream)
     if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+#if defined(RAD_CDNA2)
+    if (cdna2_i8a8_wave(g, ws, ldas, s))
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+#endif
     /* Small N at few rows: split K inside the block until the grid has ~4 blocks a CU. */
     if (g.M <= 4 && (g.lda % 8) == 0 && cdna_aligned(cdna_p(g.a), 8) && cdna_aligned(cdna_p(g.b), 8) &&
         g.N < 16 * 480) {
@@ -2094,6 +2105,10 @@ extern "C" int cdna_rad_gemm_nt_q_i8a8_tiled(const RadArgs* a, RadStream stream)
     if (ldas < 0 || mas < g.M) return CDNA_NO(RAD_E_SHAPE);
 
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
+#if defined(RAD_CDNA2)
+    if (cdna2_i8a8_wave(g, ws, ldas, s))
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+#endif
     /* The 128x128 LDS tile for prefill-sized M (the 64x64 one below for the rest and for rows that
      * are not 16-byte aligned); both compute the same bytes. */
     if (g.M > 64 && (g.lda % 16) == 0 && (g.K % 16) == 0 && cdna_aligned(cdna_p(g.a), 16) &&

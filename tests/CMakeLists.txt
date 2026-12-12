@@ -208,7 +208,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna2_(bf16|chain|collective|gdn_b1|gdn_state|hc)|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna2_(bf16|chain|collective|gdn_b1|gdn_state|hc|qsa)|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_TESTS_NO_CORE)
@@ -363,6 +363,16 @@ foreach(t ${RAD_TESTS})
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
+    if(RAD_HIP_FOUND AND TARGET libcdna2 AND TARGET libgeneric AND TARGET libref)
+      add_dependencies(${n} libcdna2 libgeneric libref)
+      target_link_libraries(${n} PRIVATE Threads::Threads)
+      target_compile_definitions(${n} PRIVATE RAD_TEST_CDNA2_DRAFT=1)
+      add_test(NAME cdna2_dspark_device_test_card COMMAND ${n} --cdna2-tp2
+               $<TARGET_FILE:libcdna2> $<TARGET_FILE:libgeneric> $<TARGET_FILE:libref>)
+      set_tests_properties(cdna2_dspark_device_test_card PROPERTIES
+        LABELS gpu RUN_SERIAL TRUE SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
   elseif(n STREQUAL "attn_rel_device_test")
     # attn_paged_rel's libr4d rows against libref on the card (tests/attn_rel_device_test.cpp).
@@ -665,6 +675,10 @@ endif()
 # 6 to 17 s by build type and load, mostly libref's GEMMs and decode steps and the engine's own
 # startups, so labelled `e2e` and kept out of the fast tier; the host and full tiers run it.
 if(TARGET engine_e2e_test)
+  add_dependencies(engine_e2e_test lfm3_bf16 inkling2 qwen3asr_bf16)
+  if(TARGET spechub)
+    add_dependencies(engine_e2e_test spechub)
+  endif()
   set_tests_properties(engine_e2e_test PROPERTIES LABELS "e2e" TIMEOUT 300)
 endif()
 if(TARGET clef_decision_test)
@@ -887,6 +901,23 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=")
+
+  add_executable(cdna2_qsa_device_test cdna2_qsa_device_test.cpp)
+  set_target_properties(cdna2_qsa_device_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(cdna2_qsa_device_test PRIVATE rad_tool_shared radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  add_dependencies(cdna2_qsa_device_test libcdna2 libgeneric libref)
+  add_test(NAME cdna2_qsa_device_test_card
+           COMMAND cdna2_qsa_device_test $<TARGET_FILE:libcdna2> $<TARGET_FILE:libref> --wpt)
+  # Keep gemm_nt_bf16_tiled as the reference at M > 16 even in a tuning shell.
+  set(RAD_TEST_QSA_ENV ${RAD_TEST_CARD_ENV} RADIANCE_CDNA2_QSA_WPT=1 RADIANCE_CDNA2_ATTN_KV=1
+                       RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS=0 RADIANCE_CDNA2_SKINNY_MAX_ROWS=0)
+  set_tests_properties(cdna2_qsa_device_test_card PROPERTIES
+    LABELS gpu
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_QSA_ENV}")
 
   add_executable(cdna2_hc_device_test cdna2_hc_device_test.cpp)
   set_target_properties(cdna2_hc_device_test PROPERTIES

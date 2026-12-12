@@ -87,7 +87,9 @@ bool operand_valid(const KfOperand& o) {
         if (x <= 0 || x > KF_MAX_NUMEL || n > KF_MAX_NUMEL / x) return false;
         n *= x;
     }
-    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_SAMPLE_PARAMS) return false;
+    if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_SEQ_POS) return false;
+    if (o.fill == KF_FILL_SEQ_POS && (!o.is_index || o.dtype != RAD_I32 || o.shape.size() != 1 ||
+        n > INT32_MAX || o.fill_chunk < 1 || o.fill_chunk > INT32_MAX)) return false;
     if (o.idx_max < 0 || o.fill_chunk < 0 || o.idx_const < -1) return false;
     if (o.has_enc) {
         if (o.sel.empty() || o.sel.size() != o.sel_rows.size() ||
@@ -132,7 +134,11 @@ int Kfixture::save(const std::string& path) const {
     if (!f) return RAD_E_IO;
     W w{ f };
     w.raw(KF_MAGIC, 4);
-    w.u32(KF_VERSION);
+    uint32_t format = 6;
+    for (const auto& c : cases)
+        for (const auto& d : c.opd)
+            if (d.fill == KF_FILL_SEQ_POS) format = 7;
+    w.u32(format);
     w.u32((uint32_t)KF_SAMPLES);
     w.str(source);
     w.str(oracle);
@@ -250,6 +256,7 @@ int Kfixture::load(const std::string& path) {
             /* A flag this reader does not know is a law it would draw as another. */
             if ((flags & ~0x1Fu) != 0) r.ok = false;
             if (!sampler_laws && (o.idx_history || o.fill == KF_FILL_SAMPLE_PARAMS)) r.ok = false;
+            if (version < 7 && o.fill == KF_FILL_SEQ_POS) r.ok = false;
             o.idx_max    = r.i64();
             o.idx_const  = r.i64();
             o.fill_chunk = r.i64();
@@ -533,6 +540,23 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
     /* Sampler rows are structs, written whole; a row that does not fit is left zero. */
     if (!weightish && !d.is_index && d.fill == KF_FILL_SAMPLE_PARAMS) {
         draw_sample_params(d, seed, (int64_t)(out->size() / sizeof(RadSampleParams)), out->data());
+        return;
+    }
+
+    if (d.is_index && d.fill == KF_FILL_SEQ_POS) {
+        /* Use idx_cu's boundaries and store i32 positions directly. With S >= n each
+         * sequence has at most one token, so the zero-filled output is already correct. */
+        const int64_t S = d.fill_chunk;
+        if (S < 1 || S >= n || n > INT32_MAX || d.dtype != RAD_I32) return;
+        int64_t begin = 0;
+        for (int64_t s = 1; s <= S; ++s) {
+            const int64_t end = s * n / S;
+            for (int64_t i = begin; i < end; ++i) {
+                const int32_t pos = (int32_t)(i - begin);
+                std::memcpy(out->data() + i * sizeof(pos), &pos, sizeof(pos));
+            }
+            begin = end;
+        }
         return;
     }
 

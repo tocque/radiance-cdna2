@@ -102,14 +102,26 @@ __device__ __forceinline__ void cdna2_skinny_mfma_body(
     const int row = lane % 16;
     const int group = lane / 16;
     const int col = tile * (Waves * 16) + threadIdx.x / kWave * 16 + row;
+    // Invalid output rows and columns only affect discarded accumulators.
+    // Point them at valid inputs once so full K strips can load unconditionally.
+    const uint16_t* ar = a + (row < m ? row : 0) * lda;
+    const uint16_t* wc = w + (int64_t)(col < n ? col : 0) * k;
     v4float acc{};
-    for (int base = 0; base < k; base += 16) {
-        const int j = base + group * 4;
+#pragma unroll 4
+    for (int strip = 0; strip < k / 16; ++strip) {
+        const int j = strip * 16 + group * 4;
+        cdna2_bf16x4 af, wf;
+        __builtin_memcpy(&af, ar + j, sizeof(af));
+        __builtin_memcpy(&wf, wc + j, sizeof(wf));
+        acc = cdna2_mfma_bf16(af, wf, acc);
+    }
+    // K is a multiple of eight. Zero-fill the second half of a partial strip.
+    if (k % 16) {
         cdna2_bf16x4 af{}, wf{};
-        // K is a multiple of eight on both launch paths.
-        if (j < k) {
-            if (row < m) __builtin_memcpy(&af, a + row * lda + j, sizeof(af));
-            if (col < n) __builtin_memcpy(&wf, w + (int64_t)col * k + j, sizeof(wf));
+        if (group < 2) {
+            const int j = k - 8 + group * 4;
+            __builtin_memcpy(&af, ar + j, sizeof(af));
+            __builtin_memcpy(&wf, wc + j, sizeof(wf));
         }
         acc = cdna2_mfma_bf16(af, wf, acc);
     }
