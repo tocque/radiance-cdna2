@@ -64,13 +64,18 @@ void cdna2_i8a8_wave_kernel(const int8_t* __restrict__ a, const float* __restric
 
 static bool cdna2_i8a8_wave(const GemmOps& g, const WScaleZero& ws, long long ldas, hipStream_t s)
 {
-    static const int lo = cdna2_row_limit("RADIANCE_CDNA2_I8A8_MIN_ROWS", 17, 16 * 65535);
-    static const int hi = cdna2_row_limit("RADIANCE_CDNA2_I8A8_MAX_ROWS", 64, 16 * 65535);
-    if (g.M < lo || g.M > hi || ws.joined_base || ws.sdt || ws.s_row_shift ||
+    static const int lo = cdna2_row_limit("RADIANCE_CDNA2_I8A8_MIN_ROWS", 5, 16 * 65535);
+    static const int hi = cdna2_row_limit("RADIANCE_CDNA2_I8A8_MAX_ROWS", -1, 16 * 65535);
+    // Above 64 rows the baseline uses 128x128 workgroups. Small output grids
+    // still leave most CUs idle. Bound the number of 16x16 waves there, unless
+    // the caller explicitly selects a row range (MAX_ROWS=0 disables it).
+    if (g.M < lo || (hi >= 0 ? g.M > hi : g.M > 512)) return false;
+    const dim3 grid((unsigned)((g.N + 15) / 16), (unsigned)((g.M + 15) / 16));
+    if (hi < 0 && g.M > 64 && (long long)grid.x * grid.y > 1280) return false;
+    if (ws.joined_base || ws.sdt || ws.s_row_shift ||
         !cdna_aligned(ws.scale, 2) || g.lda % 16 || !cdna_aligned(cdna_p(g.a), 16) ||
         !cdna_aligned(cdna_p(g.b), 16)) return false;
 
-    const dim3 grid((unsigned)((g.N + 15) / 16), (unsigned)((g.M + 15) / 16));
 #define CDNA2_I8_WAVE(G, P)                                                                       \
     CDNA_KLAUNCH(CDNA_KNAME((cdna2_i8a8_wave_kernel<G, P>)), grid, dim3(64), s,                   \
                  (const int8_t*)cdna_p(g.a), (const float*)cdna_p(g.ascale),                      \

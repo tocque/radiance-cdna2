@@ -97,7 +97,8 @@ void run(const KernelPlugin& plugin, const char* name, std::initializer_list<Rad
 void draft_i8(const KernelPlugin& plugin, hipStream_t stream)
 {
     for (int group : { 128, 256 }) {
-        for (int m : { 1, 2, 4, 5, 8, 15, 16, 17, 31, 32, 48, 63, 64, 65, 96, 128 }) {
+        for (int m : { 1, 2, 4, 5, 8, 15, 16, 17, 31, 32, 48, 63, 64, 65, 96, 128,
+                       129, 160, 192, 256, 512, 513 }) {
             const int groups = (m & 1) ? 5 : 8, k = group * groups, n = (m & 1) ? 137 : 256;
             const int lda = k + (m == 31 ? 3 : 16), ldy = n + 9;
             std::vector<int8_t> a(m * lda), b(n * k);
