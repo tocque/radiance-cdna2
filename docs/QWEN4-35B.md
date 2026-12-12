@@ -67,7 +67,7 @@ Leave the variable unset to enable the tuned defaults.
 | `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Batches scalar loads for a single row, reuses weights across three rows, and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
 | `hc-down-inject` | Issues the HC down projection and injection gates together after BF16 normalization. Requires the `hc-norm-split` and `hc-down` paths |
 | `hc-up` | Unchained Qwen4 BF16 HC up projection and mix with up to four rows. Uses one Wave64 per channel to compute its four gates in parallel in the original FP32 order |
-| `router` | One-wave stable local scatter for a single router row with at most 256 experts, 128 local experts, and top-k up to 8 |
+| `router` | Stable scatter for 128 local experts. Uses one wave for one row with up to 256 experts and top-k up to 8, and per-expert token masks for top-8 batches in the combined router operation |
 | `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
 | `hc-scalar-local-flags` | Peer notification with local polling for single-row BF16 HC collectives with width 2048 and four residual streams on double-buffered MI250 TP2 and TP4 groups. Payloads are read from peer staging |
 | `gdn-fused-b1` | Single-row, non-speculative BF16 GDN convolution and recurrence in one dispatch for the Qwen4 TP2 and TP4 head layouts with FP32 recurrence state. Preserves the BF16 rounding between the two operations |
@@ -97,6 +97,21 @@ three views add 960 MiB per GCD on Qwen4-35B-A3B at TP2, on top of roughly
 0.38 GiB for the other packed projections. The same BF16 container works for
 all paths. Each projection can fall back to its canonical weight.
 
+At TP2, the BF16 shared gate/up projection uses a 512-by-2048 weight per
+rank. On its packed rows, `gemm_nt_bf16_packed_silu` reuses that weight and
+rounds gate and up to BF16 before applying SwiGLU. It uses eight waves and
+two accumulation chains. The fused row does not inherit cached tuning
+choices for `gemm_nt_bf16_packed`. A non-default split or chain count on
+the separate projection can change the reduction order and BF16 results.
+
+To compare with separate gate/up and SwiGLU launches, set
+`RADIANCE_TUNE=gemm_nt_bf16_packed:tune_split=0` before starting the
+server. This explicitly pins the original operator and inherits its
+declared split. The optimized packed loads remain active. Use the same
+tuning cache for both runs, with default axes for a bitwise comparison.
+Any explicit pin for this projection or a `moe_sgu` buffer probe keeps
+the two launches. Unset the pin and probe to restore automatic fusion.
+
 `RADIANCE_CDNA2_PACKED_MFMA` controls the projection group. The following
 settings override it per projection.
 
@@ -119,14 +134,26 @@ at K=2048.
 
 ### Routed BF16 projections on CDNA2
 
-The default `moe` variant uses GEMV through 16 rows. On the eligible top-8
-path, `moe-silu` takes the gate/up projection and activation through 57 rows.
-Between 17 and 57 rows the down projection uses MFMA. Above 57 both projections
-use MFMA. On MI250 TP2, widening the down GEMV to 32 lost throughput at M24
-and M32. Fusing gate/up improved throughput at M57. A separate sweep raising
-the cap from 57 to 64 measured +0.46% at B58, +0.26% at B59 and losses of
-0.32–1.25% at B60–64. The two B57 runs with the same path differed by
-0.24%. The default stays at 57 pending repeatable gains at B58–59.
+The combined router operation keeps the top-8 tie order and BF16 normalization.
+On Qwen4 TP2 it computes the shared gate alongside the router through M64.
+At M2–16 one wave selects each token's routes in the scatter workgroup.
+Above M16 selection and scatter run separately. For 128 local experts the
+scatter can track up to 128 tokens in four 32-bit masks per expert. Counting
+earlier tokens gives the stable position of each selected slot. The standalone
+scatter still accepts repeated expert IDs within a token.
+
+The default `moe` variant uses GEMV through M16. For sorted down inputs at
+K=512, a half wave computes four adjacent columns when N is divisible by 32
+and the packed grid has at least 448 blocks. Smaller grids use one column
+per half wave. On the eligible top-8 path, `moe-silu` fuses gate/up with
+SwiGLU through M57, retaining both BF16 rounding points. Down switches to
+MFMA at M17 and gate/up at M58. Full 16-column MFMA tiles with K divisible
+by 64 load four fragments together in the original accumulation order.
+
+At M1–4 the default TP2 gather can feed the reduction and HC write directly.
+Standalone gather builds its inverse map in shared memory for up to 128 rows,
+768 slots and top-k up to 8 (M96 for top-8). Larger inputs use the separate
+inverse map. All paths reuse the existing weight layout and workspace.
 
 Set `RADIANCE_CDNA2_MOE_GEMV_MAX_ROWS` to an integer of at least 4 and
 `RADIANCE_CDNA2_MOE_SILU_MAX_ROWS` to 0 (disable) or at least 4. An explicit

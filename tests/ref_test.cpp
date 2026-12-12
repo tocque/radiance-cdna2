@@ -2341,6 +2341,30 @@ TEST(ernie_router_dual_sigmoid_and_per_expert_scale) {
     CHECK_NEAR(w.at(1), -0.25f, 1e-6);
 }
 
+TEST(gemm_nt_bf16_packed_silu_matches_two_bf16_rows) {
+    T x(RAD_BF16, {2, 2}), w(RAD_BF16, {4, 2}), gu(RAD_BF16, {2, 4});
+    T y(RAD_BF16, {2, 3}), want(RAD_BF16, {2, 3});
+    x.f({1, 1, -2, 1});
+    w.f({1, 1.f / 256, -1, 0, 1, 1.f / 256, 2, 1});
+    y.t.shape[1] = want.t.shape[1] = 2;  // Keep one padding element on each row.
+    y.set(2, 42);
+    want.set(2, 42);
+    // M is a band ceiling. Only two rows are live.
+    REQUIRE_EQ(run("gemm_nt_bf16_packed", A().t(x).t(w).t(gu).i("M", 7)
+                   .i("N", 4).i("K", 2).s("dtype", "bf16")), RAD_OK);
+    REQUIRE_EQ(run("silu_mul", A().t(gu).t(want).i("M", 7).i("n", 2).s("dtype", "bf16")), RAD_OK);
+    A a;
+    a.t(x).t(w).t(y).i("M", 7).i("N", 4).i("K", 2).s("dtype", "bf16");
+    REQUIRE_EQ(run("gemm_nt_bf16_packed_silu", a), RAD_OK);
+    CHECK(y.mem == want.mem);
+    // Both first projections are 1 + 1/256, exactly halfway, and round to 1.
+    CHECK_EQ(y.at(0), 0.73046875f);
+    CHECK_EQ(y.at(2), 42.f);
+    a.ps[1] = RAD_INT("N", 3);
+    CHECK_EQ(run("gemm_nt_bf16_packed_silu", a), RAD_E_SHAPE);
+    CHECK(y.mem == want.mem);
+}
+
 TEST(gemm_nt_f32_supports_bf16_weights) {
     T x(RAD_BF16, { 2, 4 }), w(RAD_BF16, { 3, 4 }), y(RAD_F32, { 2, 3 });
     x.f({ 1, 2, -1, 0.5f, -2, 0, 3, 1 });
@@ -2493,6 +2517,7 @@ TEST(op_vocabulary) {
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant", "dequant_w4",
+        "gemm_nt_bf16_packed_silu",
         "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
         "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
@@ -2515,6 +2540,7 @@ TEST(op_vocabulary) {
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
         "all_reduce", "all_gather",
+        "gemm_nt_bf16_packed", "logits_gemm_bf16_packed",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
@@ -13875,6 +13901,7 @@ std::vector<Geo> geometries() {
                                                  .s("dtype", "bf16")),
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
+        G("gemm_nt_bf16_packed_silu", "M", 3, a.i("M", R).i("N", 32).i("K", 2048).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
         /* The fused projections' forms: one input and one slice, one input and three, and
          * two inputs with a slice each (the KDA forget_b/gate_b pair). */
@@ -14028,6 +14055,8 @@ std::vector<Geo> geometries() {
         G("embed_lookup", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20).s("dtype", "f32")),
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
                                     .s("dtype", "fp8_e4m3")),
+        G("gemm_nt_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
+        G("logits_gemm_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
         G("logits_gemm", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 8).s("dtype", "f32")),
         G("logits_gemm_ggml", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 64).s("type", "q8_0").s("dtype", "f32")),
         G("embed_lookup_planes", "M", 3, a.i("M", R).i("n_embd", 64).i("n_vocab", 20).i("group", 32).s("dtype", "f32")),
