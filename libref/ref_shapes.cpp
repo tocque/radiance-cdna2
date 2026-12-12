@@ -1322,6 +1322,14 @@ SHAPE_FN(gemm_nt) {
     return Opd().t(D, { M, K }).t(D, { N, K }).t(D, { M, N }).finish("gemm_nt", operand, out);
 }
 
+SHAPE_FN(gemm_nt_bf16_packed_silu) {
+    const int64_t M = G("M"), N = G("N"), K = G("K");
+    if (M < 1 || N < 2 || N % 2 || K < 1 || act_dt(p, n_p) != RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    return Opd().t(RAD_BF16, { M, K }).t(RAD_BF16, { N, K }).t(RAD_BF16, { M, N / 2 })
+                .finish("gemm_nt_bf16_packed_silu", operand, out);
+}
+
 SHAPE_FN(gemm_nt_multi) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), K = G("K"), N0 = G("N0"), N1 = G("N1"), N2 = G("N2");

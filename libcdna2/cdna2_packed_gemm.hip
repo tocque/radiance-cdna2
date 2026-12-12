@@ -217,6 +217,87 @@ packed_gemm(const uint16_t* __restrict__ a, const uint16_t* __restrict__ packed_
     }
 }
 
+// Two lanes 16 apart need adjacent 4-element fragments in both halves of a
+// K=32 pair. Each reads eight elements in one aligned load and trades the
+// middle two fragments with its partner, preserving the MFMA operand order.
+template <int Count>
+__device__ __forceinline__ ActivationGroup<Count> paired_activation(const uint16_t* x, int g)
+{
+    using Half = uint32_t [[clang::ext_vector_type(2)]];
+    ActivationGroup<Count> act;
+    const int pos = (g & 2) * 4 + (g & 1) * 16;
+#pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        const WeightPair v = *reinterpret_cast<const WeightPair*>(x + i * kPairK + pos);
+        Half a{v[0], v[1]}, b{v[2], v[3]};
+        Half remote = g & 1 ? a : b;
+        remote[0] = __shfl_xor(remote[0], 16);
+        remote[1] = __shfl_xor(remote[1], 16);
+        act.first[i] = __builtin_bit_cast(cdna2_bf16x4, (g & 1) ? remote : a);
+        act.second[i] = __builtin_bit_cast(cdna2_bf16x4, (g & 1) ? b : remote);
+    }
+    return act;
+}
+
+// Independent K panels can be issued together when each wave has a fixed,
+// complete stripe. Even/odd chains and the split-wave sum retain their order.
+template <int Split, int Chains, int Blocks, bool Fused>
+__global__ void __launch_bounds__(Split * kWave)
+packed_stripe(const uint16_t* __restrict__ a, const uint16_t* __restrict__ packed_w,
+              uint16_t* __restrict__ y, int m, int n, int64_t lda, int64_t ldy)
+{
+    const int row_base = blockIdx.y * kTileM;
+    const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+    const int rows4 = lane / kTileN, col = lane % kTileN;
+    const int rows = min(m - row_base, kTileM);
+    constexpr int pairs = Split * Blocks;
+    constexpr int outputs = Fused ? 2 : 1;
+    const auto* x = a + (row_base + (col < rows ? col : 0)) * lda +
+                    wave * Blocks * kPairK;
+    const auto* w = packed_w + (int64_t(blockIdx.x) * pairs + wave * Blocks) * kPairValues +
+                    lane * kLaneValues;
+
+    const auto act = paired_activation<Blocks>(x, rows4);
+    WeightGroup<Blocks> wg[outputs];
+#pragma unroll
+    for (int h = 0; h < outputs; ++h)
+        wg[h] = load_weights<Blocks, false>(w + int64_t(h * (n / (2 * kTileN))) * pairs * kPairValues);
+    __shared__ float partial[outputs][Split][kTileM * kTileN];
+#pragma unroll
+    for (int h = 0; h < outputs; ++h) {
+        v4float chains[Chains]{};
+#pragma unroll
+        for (int i = 0; i < Blocks; ++i) {
+            auto& s = chains[i % Chains];
+            s = cdna2_mfma_bf16(act.first[i], weight_panel<0>(wg[h].pairs[i]), s);
+            s = cdna2_mfma_bf16(act.second[i], weight_panel<1>(wg[h].pairs[i]), s);
+        }
+        const auto sum = sum_chains<Chains>(chains);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            partial[h][wave][(rows4 * 4 + i) * kTileN + col] = sum[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int index = tid; index < kTileM * kTileN; index += Split * kWave) {
+        if (index < rows * kTileN) {
+            uint16_t v[outputs];
+#pragma unroll
+            for (int h = 0; h < outputs; ++h) {
+                float value = partial[h][0][index];
+#pragma unroll
+                for (int z = 1; z < Split; ++z) value += partial[h][z][index];
+                v[h] = f32_to_bf16(value);
+            }
+            if constexpr (Fused) {
+                const float gate = bf16_to_f32(v[0]);
+                v[0] = f32_to_bf16((gate / (1.0f + expf(-gate))) * bf16_to_f32(v[1]));
+            }
+            y[(row_base + index / kTileN) * ldy + blockIdx.x * kTileN + col] = v[0];
+        }
+    }
+}
+
 template <int Split, int Chains, int MaxRows, typename Output>
 void launch_geometry(bool nt, bool banked, const uint16_t* a, const uint16_t* w, Output* y,
                      int m, int n, int k, int64_t lda, int64_t ldy, hipStream_t stream)
@@ -360,7 +441,7 @@ extern "C" int cdna2_tune_gemm_packed(const RadParam* p, int n_p, const RadParam
 
 namespace {
 
-template <typename Output>
+template <typename Output, bool Fused = false>
 int launch_packed_gemm(const RadArgs* a, RadStream stream)
 {
     const RadTensor* A = cdna_opt(a, 0);
@@ -377,9 +458,15 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_SHAPE);
 
     long long m = 0, ma = 0;
+    if constexpr (Fused) {
+        if (n % (2 * kTileN) || k != 2048 || A->rank != 2 || Y->rank != 2 ||
+            A->shape[1] != k || Y->shape[1] != n / 2)
+            return CDNA_NO(RAD_E_SHAPE);
+    }
     const int64_t lda = cdna_rows_pitch(A, k, &ma);
-    const int64_t ldy = cdna_rows_pitch(Y, n, &m);
-    if (lda < k || lda % 8 != 0 || ldy < n || !cdna_contig(W)) return CDNA_NO(RAD_E_STRIDE);
+    const int64_t width = Fused ? n / 2 : n;
+    const int64_t ldy = cdna_rows_pitch(Y, width, &m);
+    if (lda < k || lda % 8 != 0 || ldy < width || !cdna_contig(W)) return CDNA_NO(RAD_E_STRIDE);
     if (m < 1 || m > kMaxGridRows || ma < m) return CDNA_NO(RAD_E_SHAPE);
     if (!cdna_aligned(A->data, 16) || !cdna_aligned(W->data, 16) || !cdna_aligned(Y->data, alignof(Output)))
         return CDNA_NO(RAD_E_ALIGN);
@@ -391,6 +478,20 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
     const auto* w = static_cast<const uint16_t*>(W->data);
     auto* y = static_cast<Output*>(Y->data);
     const auto hip_stream = static_cast<hipStream_t>(stream);
+    const auto geometry = geometry_for(a->p, a->n_p, a->p, a->n_p);
+    if constexpr (std::is_same_v<Output, uint16_t>) {
+        const dim3 grid(width / kTileN, (m + kTileM - 1) / kTileM);
+        if (Fused || (geometry == Geometry::split8_chains2 && !nt && !banked && k == 2048)) {
+            CDNA_KLAUNCH(CDNA_KNAME((packed_stripe<8, 2, 8, Fused>)), grid, dim3(8 * kWave),
+                         hip_stream, x, w, y, int(m), int(n), lda, ldy);
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+        if (geometry == Geometry::split2_chains1 && !nt && banked && k == 256) {
+            CDNA_KLAUNCH(CDNA_KNAME((packed_stripe<2, 1, 4, false>)), grid, dim3(2 * kWave),
+                         hip_stream, x, w, y, int(m), int(n), lda, ldy);
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+    }
     const auto run = [&](auto split, auto chains) {
         const auto run_rows = [&](auto rows) {
             launch_geometry<decltype(split)::value, decltype(chains)::value, decltype(rows)::value>(
@@ -403,7 +504,7 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
     using Four = std::integral_constant<int, 4>;
     using Eight = std::integral_constant<int, 8>;
     using One = std::integral_constant<int, 1>;
-    switch (geometry_for(a->p, a->n_p, a->p, a->n_p)) {
+    switch (geometry) {
         case Geometry::split2_chains1: run(Two{}, One{}); break;
         case Geometry::split2_chains2: run(Two{}, Two{}); break;
         case Geometry::split4_chains1: run(Four{}, One{}); break;
@@ -420,6 +521,11 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
 extern "C" int cdna2_rad_gemm_packed(const RadArgs* a, RadStream stream)
 {
     return launch_packed_gemm<uint16_t>(a, stream);
+}
+
+extern "C" int cdna2_rad_gemm_packed_silu(const RadArgs* a, RadStream stream)
+{
+    return launch_packed_gemm<uint16_t, true>(a, stream);
 }
 
 extern "C" int cdna2_rad_logits_packed(const RadArgs* a, RadStream stream)
