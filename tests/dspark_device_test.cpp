@@ -401,6 +401,31 @@ void topk_sizes(const RadKernelInfo& top) {
     }
 }
 
+// The two shards present opposite signs of zero. Compare by value, then by
+// global ID, preserving the winning float bits even when the ID uses bit 30.
+void merge_zeros(Fn launch) {
+    for (int r : {1, 4, 8, 15, 16, 17, 31, 32}) {
+        std::vector<float> pairs(4 * r);
+        for (int i = 0; i < 2 * r; ++i) {
+            const int id = INT_MAX - 2 * r + 1 + ((i + r) % (2 * r));
+            std::memcpy(&pairs[2*i], &id, sizeof(id));
+            pairs[2*i+1] = i < r ? 0.f : -0.f;
+        }
+        Device<float> g(pairs), v(std::vector<float>(r, 1.f));
+        Device<int> ids(std::vector<int>(r, -1));
+        check(rad_devtest::launch(launch, {t(g.p, RAD_F32, {1, 2, r, 2}),
+              t(ids.p, RAD_I32, {1, r}), t(v.p, RAD_F32, {1, r})},
+              {pi("M", 1), pi("R", r), pi("world_size", 2)}, nullptr) == RAD_OK,
+              "TP2 merge signed zeros");
+        const auto got = ids.get();
+        const auto scores = v.get();
+        for (int i = 0; i < r; ++i) {
+            check(got[i] == INT_MAX - 2 * r + 1 + i, "signed zero tie by ID");
+            check(scores[i] == 0.f && std::signbit(scores[i]), "preserve signed zero");
+        }
+    }
+}
+
 // Simulate gathered TP2 rows, including empty shards and an all-padding row.
 // The sampler also sends top_k > 1 and already-greedy rows through the same grid.
 void sample_merge(Fn launch) {
@@ -466,6 +491,7 @@ int cdna2_tp2(char** argv) {
         }
         near_tie(walk, walk_f32);
         topk_sizes(*gen.row_or_throw("rowtopk_f32", "row_topk", true));
+        merge_zeros(gen.row_or_throw("rowtopk_merge", "row_topk_merge", true)->launch);
         sample_merge(gen.row_or_throw("sample_merge_topk_f32", "sample_merge_topk", true)->launch);
     }
 
