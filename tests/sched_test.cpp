@@ -4260,7 +4260,10 @@ TEST(the_coupled_bind_skips_a_request_the_commit_closed) {
     CHECK_OK(f.sch.set_draft(b, draft, 3));
     REQUIRE(f.sch.step() != nullptr);
     const uint64_t b_base = f.sch.find(b)->output.size();
+    const auto before_cut = f.sch.metrics();
     CHECK_OK(f.commit(9, 0, [&](const StepEntry& e) { return e.seq == b ? 3 : 0; }));
+    CHECK_EQ(f.sch.metrics().decode_tokens - before_cut.decode_tokens, 3);  /* a: 1, b: 2 */
+    CHECK_EQ(f.sch.metrics().draft_accepted - before_cut.draft_accepted, 3);
     REQUIRE(f.sch.find(b) != nullptr);
     CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Finished);
     CHECK_EQ((int)f.sch.find(b)->output.size(), 3);          /* 1 + 2, not 1 + 4 */

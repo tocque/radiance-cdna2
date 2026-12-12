@@ -3962,6 +3962,9 @@ int Scheduler::commit(StepResult& res) {
                 --room;
                 if (!s.first_tok_us) s.first_tok_us = mono_us();
                 r.output.push_back(t);
+                /* Count only positions that fit the request, including a cut verify's
+                 * accepted prefix. Draft statistics below describe the entire verify. */
+                ++step_decode_tok_;
                 const TokenLogprobs* lp =
                     res.lp && res.first_row[i] >= 0 && r.sp.n_probs >= 0
                         ? &res.lp[res.first_row[i] + j] : nullptr;
@@ -3985,7 +3988,6 @@ int Scheduler::commit(StepResult& res) {
                 ts.nb = (int64_t)r.output.size();
                 lookup_.advance(s.look, ts);
             }
-            step_decode_tok_ += 1 + a;
 
             if (e.n_spec > 0) {
                 draft_.observe(e.n_spec, a);
