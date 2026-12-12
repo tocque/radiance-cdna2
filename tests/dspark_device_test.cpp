@@ -1,11 +1,15 @@
-/* Focused device/CPU DSpark differential. Build with hipcc, then pass libr4d.so.
- * This intentionally calls the real exported launchers, not the host SIMT emulator.
- * See docs/DSPARK-VALIDATION-WIP.md for a scoped invocation and its limitations. */
+/* DSpark device/CPU differential. The single-plugin driver takes libr4d.so.
+ * CMake also registers a CDNA2 TP2 test for the generic Markov rows and Qwen4's
+ * sharded draft projection, candidate merge and hidden-conditioned selection. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "device_test_util.h"
 #include "plugin_loader.h"
 #include <algorithm>
+#ifdef RAD_TEST_CDNA2_DRAFT
+#include <barrier>
+#include <thread>
+#endif
 #include <cmath>
 #include <climits>
 #include <cstdio>
@@ -214,7 +218,193 @@ static void checkpoint_head(Fn head, Fn walk, const char* weights_path) {
     std::printf("real head slice V=%d K=%d synthetic rows=%d: max_abs=%.9g rel_l2=%.9g min_top_margin=%.9g F32_vs_FP64_top1_mismatch=0 BF16_rounded_top1_changed=%d BF16_top_ties=%d\n",V,K,M,maxerr,std::sqrt(se/sr),minmargin,changed,ties);
 }
 
+#ifdef RAD_TEST_CDNA2_DRAFT
+namespace {
+
+// Qwen4-35B-A3B geometry. The model uses the hidden-conditioned selector over
+// merged candidates. markov() separately checks a synthetic full-vocabulary walk.
+constexpr int kVocab = 248320, kShard = kVocab / 2, kHidden = 2048;
+constexpr int kDim = 256, kTop = 16, kMaxRows = 64 * 3;
+
+struct DraftRows {
+    const RadKernelInfo &head, &top, &gather, &merge, &select, &reference;
+};
+
+int token(int shard, int j) {
+    return shard == 0 ? j + 1 : kVocab - 1 - j;
+}
+
+void draft_rank(int rank, DraftRows k, std::barrier<>& gate) {
+    hipcheck(hipSetDevice(rank));
+    hipStream_t stream = nullptr;
+    hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+
+    // A sparse head gives exact F32 scores on both devices. Only the first
+    // two channels contribute. Shard order alternates, including exact ties.
+    std::vector<uint16_t> weights(size_t(kShard) * kHidden);
+    for (int j = 0; j < kTop; ++j) {
+        const int id = token(rank, j) - rank * kShard;
+        weights[id * kHidden] = bf(32 - j);
+        weights[id * kHidden + 1] = bf(rank ? -0.25f : 0.25f);
+    }
+    Device<uint16_t> w(weights);
+    std::vector<uint16_t>().swap(weights);
+    std::vector<uint16_t> pred(kVocab * kDim), succ(kVocab * kDim);
+    for (int s = 0; s < 2; ++s) {
+        const float sign = s ? -1.f : 1.f;
+        for (int j : {0, 7})
+            std::fill_n(&pred[token(s, j) * kDim], kDim, bf(sign));
+        std::fill_n(&succ[token(s, 7) * kDim], kDim, bf(sign / 32));
+        // The strongest edge is outside the global top 16. It must never win.
+        std::fill_n(&succ[token(s, 15) * kDim], kDim, bf(sign));
+    }
+    Device<uint16_t> dp(pred), ds(succ);
+    const RadParam gp[] = {pi("world_size", 2), pi("numel", kMaxRows * kTop * 2),
+                           ps("dtype", "f32"), pi("row", kTop * 2)};
+    void* instance = nullptr;
+    check(k.gather.init && k.gather.fini &&
+          k.gather.init(gp, std::size(gp), rank, 2, &instance) == RAD_OK, "TP2 gather init");
+
+    for (const auto& [batch, steps] : {std::pair{1, 1}, {1, 3}, {4, 3}, {8, 3}, {16, 1},
+                                      {16, 2}, {16, 3}, {16, 7}, {32, 3}, {64, 3}}) {
+        const int rows = batch * steps, block = steps + 1;
+        check(rows <= kMaxRows, "TP2 gather capacity");
+        std::vector<int> anchor(batch * block, -1), cand(rows * kTop), expected(rows);
+        std::vector<float> unary(rows * kTop);
+        std::vector<uint16_t> hidden(rows * kHidden), hp(rows * kDim);
+        for (int b = 0; b < batch; ++b) anchor[b * block] = token(b % 2, 0);
+        for (int r = 0; r < rows; ++r) {
+            const int x = r % 3 - 1;
+            hidden[r * kHidden] = bf(1);
+            hidden[r * kHidden + 1] = bf(x);
+            std::fill_n(&hp[r * kDim], kDim, bf(r % 2 ? 2.f : -2.f));
+            for (int i = 0; i < kTop; ++i) {
+                const int shard = (i % 2) ^ (x < 0);
+                cand[r * kTop + i] = token(shard, i / 2);
+                unary[r * kTop + i] = 32 - i / 2 + x * (shard ? -0.25f : 0.25f);
+            }
+        }
+        const RadParam sel[] = {pi("M", batch), pi("steps", steps), pi("top_k", kTop),
+                                pi("rank", kDim), pi("n_vocab", kVocab), pi("anchor_stride", block)};
+        auto select = [&](Fn launch, int* ids, float* values, uint16_t* h, int* anchors,
+                          uint16_t* p, uint16_t* u, int* out, RadStream queue) {
+            const RadTensor ts[] = {
+                t(ids, RAD_I32, {rows, kTop}), t(values, RAD_F32, {rows, kTop}),
+                t(h, RAD_BF16, {rows, kDim}), t(anchors, RAD_I32, {batch * block}),
+                t(p, RAD_BF16, {kVocab, kDim}), t(u, RAD_BF16, {kVocab, kDim}),
+                t(out, RAD_I32, {batch, steps})};
+            RadArgs a{};
+            a.t = ts; a.n_t = std::size(ts); a.p = sel; a.n_p = std::size(sel);
+            a.rank = rank; a.world_size = 2;
+            check(launch(&a, queue) == RAD_OK, "dflash_select launch");
+        };
+        select(k.reference.launch, cand.data(), unary.data(), hp.data(), anchor.data(),
+               pred.data(), succ.data(), expected.data(), nullptr);
+        // The sign of hp determines whether the edge stays on its predecessor's
+        // shard or crosses to the other one. A walk ignoring hp fails on row 0.
+        for (int b = 0; b < batch; ++b) {
+            int s = b % 2;
+            for (int l = 0; l < steps; ++l) {
+                int r = b * steps + l;
+                if (r % 2 == 0) s ^= 1;
+                check(expected[r] == token(s, 7), "hidden-conditioned CPU oracle");
+            }
+        }
+
+        Device<uint16_t> dx(hidden), dh(hp);
+        Device<int> da(anchor), di(std::vector<int>(rows * kTop, -1)), dout(std::vector<int>(rows, -1));
+        Device<float> dl(std::vector<float>(rows * kShard, -1)), dv(std::vector<float>(rows * kTop, -1)),
+                      pair(std::vector<float>(rows * kTop * 2, -1)),
+                      all(std::vector<float>(rows * kTop * 4, -1));
+        const RadTensor logits = t(dl.p, RAD_F32, {rows, kShard});
+        const RadTensor ids = t(di.p, RAD_I32, {rows, kTop});
+        const RadTensor scores = t(dv.p, RAD_F32, {rows, kTop});
+        const RadTensor local = t(pair.p, RAD_F32, {rows, kTop, 2});
+        const RadTensor global = t(all.p, RAD_F32, {rows, 2 * kTop, 2});
+        const RadTensor tt[] = {logits, ids, scores, local};
+        const RadParam tp[] = {pi("M", rows), pi("N", kShard), pi("R", kTop),
+                               pi("vocab_off", rank * kShard), ps("dtype", "f32")};
+        RadArgs a{};
+        a.rank = rank; a.world_size = 2;
+        a.t = tt; a.n_t = std::size(tt); a.p = tp; a.n_p = std::size(tp);
+        a.scratch_bytes = k.top.scratch ? k.top.scratch(&a) : 0;
+        check(a.scratch_bytes >= 0, "row_topk scratch size");
+        Device<uint8_t> scratch(std::vector<uint8_t>(a.scratch_bytes));
+        a.scratch = scratch.p;
+        // Finish all synchronous allocations before either rank issues a peer wait.
+        gate.arrive_and_wait();
+        check(rad_devtest::launch(k.head.launch,
+            {t(dx.p, RAD_BF16, {rows, kHidden}), t(w.p, RAD_BF16, {kShard, kHidden}), logits},
+            {pi("M", rows), pi("n_vocab", kShard), pi("n_embd", kHidden), ps("dtype", "bf16")},
+            stream) == RAD_OK, "TP2 draft logits");
+        check(k.top.launch(&a, stream) == RAD_OK, "TP2 local row_topk");
+        const RadTensor gt[] = {local, global};
+        RadArgs g{};
+        g.rank = rank; g.world_size = 2; g.instance = instance;
+        g.t = gt; g.n_t = std::size(gt); g.p = gp; g.n_p = std::size(gp);
+        check(k.gather.launch(&g, stream) == RAD_OK, "TP2 peer gather");
+        check(rad_devtest::launch(k.merge.launch, {global, ids, scores},
+            {pi("M", rows), pi("R", kTop), pi("world_size", 2), ps("dtype", "bf16")},
+            stream) == RAD_OK, "TP2 row_topk_merge");
+        select(k.select.launch, di.p, dv.p, dh.p, da.p, dp.p, ds.p, dout.p, stream);
+        hipcheck(hipStreamSynchronize(stream));
+        gate.arrive_and_wait();
+        check(di.get() == cand, "TP2 global top-16 token IDs");
+        check(dv.get() == unary, "TP2 global top-16 F32 scores");
+        check(dout.get() == expected, "TP2 DFlash2 selection vs libref");
+        if (!rank) std::printf("TP2 DFlash2 B%d T%d merged top-16 and hp selection: PASS\n", batch, block);
+    }
+    gate.arrive_and_wait();
+    k.gather.fini(instance);
+    hipcheck(hipStreamDestroy(stream));
+}
+
+int cdna2_tp2(char** argv) {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count != 2) return 77;
+    for (int rank = 0; rank < 2; ++rank) {
+        hipDeviceProp_t prop{};
+        hipcheck(hipGetDeviceProperties(&prop, rank));
+        if (std::strncmp(prop.gcnArchName, "gfx90a", 6) != 0) return 77;
+        int peer = 0;
+        hipcheck(hipDeviceCanAccessPeer(&peer, rank, 1 - rank));
+        if (!peer) return 77;
+    }
+    KernelPlugin cdna, gen, ref;
+    cdna.open_or_throw(argv[2], false);
+    gen.open_or_throw(argv[3], false);
+    ref.open_or_throw(argv[4], false);
+    Fn walk = gen.row_or_throw("dflash_markov_greedy_bf16", "dflash_markov_greedy", true)->launch;
+    Fn walk_f32 = gen.row_or_throw("dflash_markov_greedy_f32", "dflash_markov_greedy_f32", true)->launch;
+    for (int rank = 0; rank < 2; ++rank) {
+        hipcheck(hipSetDevice(rank));
+        std::printf("GCD %d synthetic full-vocabulary Markov differential\n", rank);
+        for (int r : {32, 64, 128, 256, 512}) {
+            markov(walk, r, false);
+            markov(walk_f32, r, true);
+        }
+        near_tie(walk, walk_f32);
+    }
+
+    DraftRows rows{*cdna.row_or_throw("logits_gemm_bf16", "logits_gemm", true),
+                   *gen.row_or_throw("rowtopk_f32", "row_topk", true),
+                   *cdna.row_or_throw("cdna_all_gather_u32", "all_gather", true),
+                   *gen.row_or_throw("rowtopk_merge", "row_topk_merge", true),
+                   *gen.row_or_throw("dflash_select_bf16", "dflash_select", true),
+                   *ref.row_or_throw("ref_dflash_select", "dflash_select")};
+    std::barrier gate(2);
+    std::thread other(draft_rank, 1, rows, std::ref(gate));
+    draft_rank(0, rows, gate);
+    other.join();
+    return 0;
+}
+} // namespace
+#endif
+
 int main(int argc,char** argv) {
+#ifdef RAD_TEST_CDNA2_DRAFT
+    if (argc == 5 && !std::strcmp(argv[1], "--cdna2-tp2")) return cdna2_tp2(argv);
+#endif
     check(argc==2 || (argc==4 && !std::strcmp(argv[2],"--head-weights")),"usage: dspark_device_test libr4d.so [--head-weights file]");
     int n_devices = 0;
     if (hipGetDeviceCount(&n_devices) != hipSuccess || n_devices == 0) return 77;

@@ -2493,7 +2493,8 @@ TEST(op_vocabulary) {
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant", "dequant_w4",
-        "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
+        "gemm_nt", "gemm_nt_bf16_packed", "logits_gemm_bf16_packed",
+        "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
         "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
@@ -13876,6 +13877,8 @@ std::vector<Geo> geometries() {
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
+        G("gemm_nt_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
+        G("logits_gemm_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
         /* The fused projections' forms: one input and one slice, one input and three, and
          * two inputs with a slice each (the KDA forget_b/gate_b pair). */
         G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).s("dtype", "f32")),

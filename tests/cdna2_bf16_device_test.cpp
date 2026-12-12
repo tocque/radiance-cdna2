@@ -1,4 +1,4 @@
-/* BF16 projection, expert, router and gather checks on a single gfx90a GCD. */
+/* BF16 projection, expert, router, gather and PLE history checks on gfx90a. */
 #include "device_test_util.h"
 #include "rad_plugin.h"
 
@@ -90,6 +90,95 @@ void run(const KernelPlugin& plugin, const char* name, std::initializer_list<Rad
         hipcheck(hipGraphDestroy(graph), "destroy graph");
     }
     hipcheck(hipStreamSynchronize(stream), "finish launch");
+}
+
+// Hash against the committed token stream, independently of the device's rolling offsets.
+void ple_ids(const KernelPlugin& plugin, hipStream_t stream)
+{
+    using Tokens = std::vector<int32_t>;
+    constexpr int eos = 248044, heads = 16, slots = 16, width = 2 + 3, ld = heads + 3;
+    const std::vector<int64_t> mult{ 23703573157769LL, 20109073645365LL, 8052911324071LL };
+    const std::vector<int64_t> sizes{ 10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
+        10000169, 10000189, 10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339 };
+    std::vector<int64_t> offsets(heads);
+    std::exclusive_scan(sizes.begin(), sizes.end(), offsets.begin(), int64_t{0});
+    const Device<int64_t> dm(mult), dv(sizes), dorigin(offsets);
+    Tokens window(slots * width + 8, -17), accepted(slots, 1);
+    const Device<int32_t> state(window);
+    std::array<Tokens, slots> history;
+    struct Row { int slot; bool cold; int keep; Tokens tok; }; // keep = 0 for prefill
+    auto step = [&](const std::vector<Row>& batch, const Tokens& ahead = {}, int prefix = 0) {
+        const bool verify = batch.front().keep != 0;
+        const int n = (int)batch.size(), a = (int)ahead.size();
+        Tokens tok(prefix, 7), cu{prefix}, idx, warm, acc;
+        for (const Row& r : batch) {
+            tok.insert(tok.end(), r.tok.begin(), r.tok.end());
+            cu.push_back((int)tok.size());
+            idx.push_back(r.slot);
+            warm.push_back(!r.cold);
+            acc.push_back(r.cold ? 1 : accepted[r.slot]);
+        }
+        const int m = cu.back();
+        tok.insert(tok.end(), ahead.begin(), ahead.end());
+        const Device<int32_t> dt(tok), dc(cu), di(idx), dh(warm), da(acc);
+        Tokens ids(m * ld + 8, -1), hints(a * heads + 8, -1);
+        const Device<int32_t> out(ids), next(hints);
+        run(plugin, "ngram_ids_i32", {
+                tens(dt.p, RAD_I32, { m + a }), tens(state.p, RAD_I32, { slots, width }),
+                tens(dc.p, RAD_I32, { n + 1 }), tens(dm.p, RAD_I64, { 3 }),
+                tens(dv.p, RAD_I64, { heads }), tens(dorigin.p, RAD_I64, { heads }),
+                tens(di.p, RAD_I32, { n }), tens(dh.p, RAD_I32, { n }),
+                verify ? tens(da.p, RAD_I32, { n }) : RadTensor{},
+                tens(out.p, RAD_I32, { m, heads }, { ld, 1 }),
+                a ? tens(next.p, RAD_I32, { a, heads }) : RadTensor{} },
+            { RAD_INT("M", 1024), RAD_INT("heads", heads), RAD_INT("ngram", 3), RAD_INT("eos", eos) },
+            stream, false);
+        for (int i = 0; i < n; ++i) {
+            const Row& r = batch[i];
+            auto& hist = history[r.slot];
+            if (r.cold) hist = { eos, eos };
+            const size_t start = hist.size();
+            for (int j = cu[i]; j < cu[i + 1] + (i == n - 1 ? a : 0); ++j) {
+                const int x = tok[j], y = x == eos ? eos : hist.back();
+                const int z = y == eos ? eos : hist[hist.size() - 2];
+                const int64_t pair = x * mult[0] ^ y * mult[1], triple = pair ^ z * mult[2];
+                int32_t* row = j < m ? &ids[j * ld] : &hints[(j - m) * heads];
+                for (int h = 0; h < heads; ++h)
+                    row[h] = (int32_t)(offsets[h] + (h < heads / 2 ? pair : triple) % sizes[h]);
+                hist.push_back(x);
+            }
+            // Ahead rows never commit. Decode stores all candidate tails, even on first rejection.
+            const auto end = hist.begin() + start + r.tok.size();
+            std::copy(verify ? hist.begin() + start - 1 : end - 2, end, window.begin() + r.slot * width);
+            hist.resize(start + (verify ? r.keep : r.tok.size()));
+            accepted[r.slot] = verify ? r.keep : 1;
+        }
+        CHECK(out.get() == ids);
+        CHECK(next.get() == hints);
+        CHECK(state.get() == window);
+    };
+    Tokens prompt(513), tail(259);
+    std::iota(prompt.begin(), prompt.end(), 100);
+    std::iota(tail.begin(), tail.end(), 700);
+    prompt[255] = tail[1] = eos;
+    step({ { 15, true, 0, prompt } }, tail);
+    // Prefill half of a mixed batch: cu starts past the decode rows, which must be untouched.
+    step({ { 0, true, 0, { 0, 13 } }, { 15, false, 0, tail } }, {}, 4);
+    int round = 0;
+    for (int t : { 4, 4, 2, 1 }) {
+        ++round;
+        std::vector<Row> batch;
+        for (int i = 0; i < slots; ++i) {
+            const int s = (round + i) % slots;
+            Tokens tokens(t);
+            std::iota(tokens.begin(), tokens.end(), 1000 * round + 10 * s);
+            if (round == 1 && s == 1) tokens[1] = eos;
+            batch.push_back({ s, history[s].empty(), 1 + s % t, tokens });
+        }
+        step(batch);
+    }
+    step({ { 15, true, 0, { 42 } } }); // Recycle a warm slot for a new single-token prompt.
+    step({ { 15, false, 1, { 0 } } });
 }
 
 template <typename T>
@@ -538,6 +627,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2 || argc == 3);
     const bool silu_bench = argc == 3 && std::strcmp(argv[2], "--silu-bench") == 0;
     const bool silu_check = argc == 3 && std::strcmp(argv[2], "--silu-check") == 0;
+    const bool ple_check = argc == 3 && std::strcmp(argv[2], "--ple-check") == 0;
     int count = 0, device = -1;
     if (hipGetDeviceCount(&count) == hipSuccess) {
         for (int i = 0; i < count; ++i) {
@@ -549,7 +639,18 @@ int main(int argc, char** argv)
     if (device < 0) return 77;
     hipcheck(hipSetDevice(device), "select gfx90a");
     KernelPlugin plugin;
-    plugin.open_or_throw(argv[1], silu_bench || silu_check);
+    plugin.open_or_throw(argv[1]);
+    if (ple_check) {
+        for (int i = device; i < count; ++i) {
+            hipDeviceProp_t prop{};
+            hipcheck(hipGetDeviceProperties(&prop, i), "device props");
+            if (std::strncmp(prop.gcnArchName, "gfx90a", 6) != 0) continue;
+            hipcheck(hipSetDevice(i), "select PLE device");
+            ple_ids(plugin, nullptr);
+            std::printf("gfx90a device %d PLE hashes and rolling state match committed history\n", i);
+        }
+        return 0;
+    }
     hipStream_t stream = nullptr;
     hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
     if (silu_bench || silu_check) {
@@ -571,6 +672,7 @@ int main(int argc, char** argv)
         std::puts("CDNA2 routed BF16 SwiGLU matches split projection and activation byte for byte");
         return 0;
     }
+    ple_ids(plugin, stream);
     std::ofstream file;
     std::ofstream* exact = nullptr;
     if (argc == 3) {
