@@ -60,9 +60,9 @@ void write_exact(std::ofstream* file, const std::vector<T>& v)
     CHECK(file->good());
 }
 
-void run(const KernelPlugin& plugin, const char* name, std::initializer_list<RadTensor> tensors,
-         std::initializer_list<RadParam> parameters, hipStream_t stream, bool replay,
-         const Device<int32_t>* scratch = nullptr)
+void enqueue(const KernelPlugin& plugin, const char* name, std::initializer_list<RadTensor> tensors,
+             std::initializer_list<RadParam> parameters, hipStream_t stream,
+             const Device<int32_t>* scratch = nullptr)
 {
     const auto* row = plugin.row(name);
     CHECK(row && row->launch);
@@ -75,13 +75,20 @@ void run(const KernelPlugin& plugin, const char* name, std::initializer_list<Rad
         args.scratch = scratch->p;
         args.scratch_bytes = scratch->n * sizeof(int32_t);
     }
+    CHECK(row->launch(&args, stream) == RAD_OK);
+}
+
+void run(const KernelPlugin& plugin, const char* name, std::initializer_list<RadTensor> tensors,
+         std::initializer_list<RadParam> parameters, hipStream_t stream, bool replay,
+         const Device<int32_t>* scratch = nullptr)
+{
     if (!replay) {
-        CHECK(row->launch(&args, stream) == RAD_OK);
+        enqueue(plugin, name, tensors, parameters, stream, scratch);
     } else {
         hipGraph_t graph = nullptr;
         hipGraphExec_t exec = nullptr;
         hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture");
-        CHECK(row->launch(&args, stream) == RAD_OK);
+        enqueue(plugin, name, tensors, parameters, stream, scratch);
         hipcheck(hipStreamEndCapture(stream, &graph), "end capture");
         hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
         for (int rep = 0; rep < 3; ++rep) hipcheck(hipGraphLaunch(exec, stream), "replay");
@@ -375,6 +382,128 @@ void routed_silu(const KernelPlugin& plugin, hipStream_t stream, int m, int ne,
     }
 }
 
+// Replay the complete local route with changing occupancy. Nine equal maxima straddle
+// the top-8 cutoff. Expert 255 must lose the tie, leaving exactly "live" local slots.
+void routed_graph(const KernelPlugin& plugin, hipStream_t stream, int m, bool unaligned)
+{
+    constexpr int k = 2048, mid = 512, ne = 256, local = 128, top = 8;
+    constexpr int active[top] = { 0, 1, 31, 63, 64, 95, 126, 127 };
+    const int slots = m * top;
+    std::vector<uint16_t> router_w(ne * k);
+    const auto id = [&](int live, int j) { return j < live ? active[j] : local + j; };
+    for (int live = 0; live <= top; ++live) {
+        for (int j = 0; j < top; ++j)
+            router_w[id(live, j) * k + live + 1] = rad_f32_to_bf16(16);
+        router_w[(ne - 1) * k + live + 1] = rad_f32_to_bf16(16);
+    }
+
+    // Only active experts have weights. Some runs mix aligned and unaligned entries
+    // in the same device pointer table. A gate of 32 makes 1 + exp(-gate) exactly 1 in FP32.
+    constexpr int gu_size = 2 * mid * k + 8, down_size = k * mid + 8;
+    std::vector<uint16_t> gu(top * gu_size), down(top * down_size);
+    const auto pad = [&](int j) { return unaligned && (j & 1); };
+    for (int j = 0; j < top; ++j) {
+        const int base = j * gu_size + pad(j);
+        for (int c = 0; c < mid; ++c) {
+            gu[base + c * k] = rad_f32_to_bf16(32);
+            gu[base + (mid + c) * k + k - 1] = rad_f32_to_bf16(1 << ((c + j) % 4));
+        }
+        for (int c = 0; c < k; ++c)
+            down[j * down_size + pad(j) + c * mid + c % mid] = rad_f32_to_bf16(j + 1);
+    }
+    const Device<uint16_t> rw(router_w), gw(gu), dw(down);
+    std::vector<const uint16_t*> gu_ptr(local), down_ptr(local);
+    for (int j = 0; j < top; ++j) {
+        gu_ptr[active[j]] = gw.p + j * gu_size + pad(j);
+        down_ptr[active[j]] = dw.p + j * down_size + pad(j);
+    }
+    const Device<const uint16_t*> gt(gu_ptr), dt(down_ptr);
+    const Device<uint16_t> x(std::vector<uint16_t>(m * k, 0)), lg(std::vector<uint16_t>(m * ne, 0));
+    const Device<uint16_t> ew(std::vector<uint16_t>(slots, 0)), h(std::vector<uint16_t>(slots * mid, 0));
+    const Device<uint16_t> y(std::vector<uint16_t>(slots * k, 0)), out(std::vector<uint16_t>(m * k, 0));
+    const Device<int32_t> ids(std::vector<int32_t>(slots, -2)), sorted(std::vector<int32_t>(slots, -2));
+    const Device<int32_t> off(std::vector<int32_t>(local + 1, -2)), cnt(std::vector<int32_t>(local, -2));
+    const Device<int32_t> scratch(std::vector<int32_t>(slots, -2));
+    const auto order = tens(sorted.p, RAD_I32, { slots }), offsets = tens(off.p, RAD_I32, { local + 1 });
+    const auto src = tens(x.p, RAD_BF16, { m, k }), weights = tens(ew.p, RAD_BF16, { m, top });
+    const auto hidden = tens(h.p, RAD_BF16, { slots, mid }), rows = tens(y.p, RAD_BF16, { slots, k });
+
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture local MoE");
+    enqueue(plugin, "router_gemm_topk_scatter_bf16", {
+        src, tens(rw.p, RAD_BF16, { ne, k }), {}, tens(lg.p, RAD_BF16, { m, ne }),
+        tens(ids.p, RAD_I32, { m, top }), weights, order, offsets, tens(cnt.p, RAD_I32, { local }), {} },
+        { RAD_INT("K", k), RAD_INT("n_expert", ne), RAD_INT("n_local", local),
+          RAD_INT("top_k", top), RAD_INT("expert_base", 0), RAD_INT("norm", 1),
+          RAD_STR("dtype", "bf16") }, stream);
+    enqueue(plugin, "moe_gemm_silu_bf16", {
+        src, tens(gt.p, RAD_BF16, { local, 2 * mid, k }, { 0, k, 1 }), order, offsets, hidden },
+        { RAD_INT("M", m), RAD_INT("N", 2 * mid), RAD_INT("K", k), RAD_INT("n_expert", local),
+          RAD_INT("top_k", top), RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") }, stream);
+    enqueue(plugin, "moe_gemm_bf16", {
+        hidden, tens(dt.p, RAD_BF16, { local, k, mid }, { 0, mid, 1 }), order, offsets, rows },
+        { RAD_INT("M", m), RAD_INT("N", k), RAD_INT("K", mid), RAD_INT("n_expert", local),
+          RAD_INT("top_k", top), RAD_STR("a_order", "sorted"), RAD_STR("dtype", "bf16") }, stream);
+    enqueue(plugin, "moe_gather_bf16", {
+        rows, weights, order, {}, {}, tens(out.p, RAD_BF16, { m, k }) },
+        { RAD_INT("M", m), RAD_INT("n", k), RAD_INT("top_k", top), RAD_STR("act", "none") },
+        stream, &scratch);
+    hipcheck(hipStreamEndCapture(stream, &graph), "end local MoE capture");
+    hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate local MoE graph");
+
+    for (int load : { top, -1, 0, 1 }) {
+        std::vector<uint16_t> input_rows(m * k);
+        std::vector<int32_t> expected(slots);
+        for (int t = 0; t < m; ++t) {
+            const int live = load < 0 ? t % (top + 1) : load;
+            input_rows[t * k] = rad_f32_to_bf16(1);
+            input_rows[t * k + live + 1] = rad_f32_to_bf16(1);
+            input_rows[t * k + k - 1] = rad_f32_to_bf16(t + 1);
+            for (int j = 0; j < top; ++j) expected[t * top + j] = id(live, j);
+        }
+        const Routing route(expected, local);
+        hipcheck(hipMemcpyAsync(x.p, input_rows.data(), x.n * sizeof(uint16_t),
+                                hipMemcpyHostToDevice, stream), "change local MoE routes");
+        hipcheck(hipGraphLaunch(exec, stream), "replay local MoE");
+        hipcheck(hipStreamSynchronize(stream), "finish local MoE");
+        CHECK(ids.get() == expected && sorted.get() == route.sorted && off.get() == route.offsets);
+        CHECK(ew.get() == std::vector<uint16_t>(slots, rad_f32_to_bf16(0.125f)));
+        const auto counts = cnt.get();
+        for (int e = 0; e < local; ++e) CHECK(counts[e] == route.offsets[e + 1] - route.offsets[e]);
+
+        const auto act = h.get(), projected = y.get(), combined = out.get();
+        std::vector<float> sums(m * k);
+        for (int r = 0; r < slots; ++r) {
+            const int slot = route.sorted[r], t = slot / top, j = slot % top;
+            for (int c = 0; c < k; ++c) {
+                const int a = slot < 0 ? 0 : 32 * (t + 1) * (1 << ((c + j) % 4));
+                if (c < mid) CHECK(act[r * mid + c] == rad_f32_to_bf16(a));
+                const auto value = rad_f32_to_bf16(a * (j + 1));
+                CHECK(projected[r * k + c] == value);
+                if (slot >= 0) sums[t * k + c] += 0.125f * rad_bf16_to_f32(value);
+            }
+        }
+        for (size_t i = 0; i < sums.size(); ++i) CHECK(combined[i] == rad_f32_to_bf16(sums[i]));
+    }
+    // No finite winners. Reusing stale ids would violate the per-token bitmap invariant.
+    if (m == 1 || m == 4 || m == 17) {
+        std::vector<uint16_t> invalid(m * k, 0x7fc0);
+        hipcheck(hipMemcpyAsync(x.p, invalid.data(), x.n * sizeof(uint16_t),
+                                hipMemcpyHostToDevice, stream), "replace input with NaNs");
+        hipcheck(hipGraphLaunch(exec, stream), "replay empty routes");
+        hipcheck(hipStreamSynchronize(stream), "finish empty routes");
+        CHECK(ids.get() == std::vector<int32_t>(slots, -1));
+        CHECK(ew.get() == std::vector<uint16_t>(slots, 0));
+        CHECK(sorted.get() == std::vector<int32_t>(slots, -1));
+        CHECK(off.get() == std::vector<int32_t>(local + 1, 0));
+        CHECK(cnt.get() == std::vector<int32_t>(local, 0));
+        CHECK(out.get() == std::vector<uint16_t>(m * k, 0));
+    }
+    hipcheck(hipGraphExecDestroy(exec), "destroy local MoE replay");
+    hipcheck(hipGraphDestroy(graph), "destroy local MoE graph");
+}
+
 template <int n = 256, int k = 2048>
 void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact,
             int m, int local, bool shared, bool ties, int base = -1, int top_k = 8)
@@ -566,6 +695,8 @@ int main(int argc, char** argv)
             routed_silu(plugin, stream, 4, 128, 8, false, false);
             for (int m : { 5, 8, 16, 17, 32, 33, 48, 49, 57, 58, 64, 128, 257 })
                 routed_silu(plugin, stream, m, 128, 4, m == 5 || m == 257, false);
+            for (int m : { 1, 4, 15, 16, 17, 32, 57, 58, 64, 65 })
+                routed_graph(plugin, stream, m, m == 15 || m == 58);
         }
         hipcheck(hipStreamDestroy(stream), "destroy stream");
         std::puts("CDNA2 routed BF16 SwiGLU matches split projection and activation byte for byte");
@@ -613,6 +744,11 @@ int main(int argc, char** argv)
     experts(plugin, stream, 1, 73, 24, 11, false, false, 0);
     experts(plugin, stream, 2, 73, 24, 11, false, true, 8);
     experts(plugin, stream, 17, 73, 24, 11, false, false, 8);
+    // Complete and partial MFMA waves sharing a block, and odd weight pitches.
+    for (bool sorted : { false, true })
+        experts(plugin, stream, 17, 73, 64, 11, false, sorted, 8);
+    for (int n : { 32, 64, 96, 97, 864, 896, 928, 2016, 2080 })
+        experts(plugin, stream, 2, n, 512, 11, false, true, 8);
 
     router(plugin, stream, exact, 1, 64, true, true);
     router(plugin, stream, exact, 1, 128, true, true, 0);
@@ -633,6 +769,10 @@ int main(int argc, char** argv)
     gather<float>(plugin, stream, exact, 4, 521, 8, true, false);
     gather<uint16_t>(plugin, stream, exact, 5, 73, 8, false, false);
     gather<float>(plugin, stream, exact, 1, 73, 9, false, false);
+    for (int m : { 95, 96, 97 })
+        gather<float>(plugin, stream, exact, m, 521, 8, true, true);
+    for (int m : { 127, 128, 129 })
+        gather<uint16_t>(plugin, stream, exact, m, 73, 1, false, false);
 
     hipcheck(hipStreamDestroy(stream), "destroy stream");
     std::puts("CDNA2 BF16 projection, MoE, router and gather checks passed");
