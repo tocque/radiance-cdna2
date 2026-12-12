@@ -199,6 +199,19 @@ gemm_rowsplit_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict_
 }
 
 #if defined(RAD_CDNA2)
+// Spread narrow a/b projections over several blocks per output column.
+// The K partition, reduction and BF16 rounding stay unchanged.
+__global__ void __launch_bounds__(256)
+gdn_ab_rowsplit(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
+                uint16_t* __restrict__ y, int m, int k, long long lda, long long ldy)
+{
+    constexpr int rows = 2;
+    __shared__ float red[4][rows];
+    const int first = blockIdx.y * rows;
+    gemm_rowsplit_body<rows, 0, 256>(a + first * lda, b, y + first * ldy, min(m - first, rows),
+                                    blockIdx.x, k, lda, ldy, red);
+}
+
 constexpr int kGdnInputAbThreads = 128;
 constexpr int kGdnInputTileRows = 16;
 constexpr int kGdnAbTileRows = kGdnInputTileRows / 2;
@@ -754,6 +767,14 @@ extern "C" int cdna_rad_gemm_nt_bf16_m16(const RadArgs* a, RadStream stream)
     const bool rowsplit = N < 512;
 #endif
     if (rowsplit) {
+#if defined(RAD_CDNA2)
+        if (!f16 && M > 2 && M <= 16 && cdna2_gdn_ab(M, N, K)) {
+            CDNA_KLAUNCH(gdn_ab_rowsplit, dim3(N, (M + 1) / 2), dim3(256), s,
+                         (const uint16_t*)cdna_p(A), (const uint16_t*)cdna_p(B),
+                         (uint16_t*)cdna_p(Y), (int)M, (int)K, a_ld, y_ld);
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
+#endif
 #define LAUNCH_RS(MTV)                                                                       \
     do {                                                                                     \
         if (!f16) CDNA_KLAUNCH(CDNA_KNAME((gemm_rowsplit_kernel<MTV, 0>)), dim3((unsigned)N, (M + MTV - 1) / MTV), dim3(256), s, \

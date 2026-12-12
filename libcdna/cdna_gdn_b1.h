@@ -224,10 +224,10 @@ __device__ __forceinline__ void gdn_conv_recurrent_b1_body(const GdnRuArgs& p,
     gdn_conv_recurrent_direct_body<Heads, PerHead>(p, c, arrivals, 0, cv_slot, p.sidx[0]);
 }
 
-template <int Heads>
+template <int Heads, bool PerHead>
 __global__ __launch_bounds__(kTHR)
 void gdn_conv_recurrent_direct_batch_kernel(const GdnRuArgs p, GdnB1Conv c,
-                                            long x_pitch, long idx_pitch, int rows)
+                                            long x_pitch, long idx_pitch, int rows, unsigned* arrivals)
 {
     const int seq = blockIdx.y;
     const int bos = p.cu[seq], eos = p.cu[seq + 1];
@@ -235,7 +235,10 @@ void gdn_conv_recurrent_direct_batch_kernel(const GdnRuArgs p, GdnB1Conv c,
     if (bos < 0 || bos >= rows || eos != bos + 1 || cv_slot >= c.slots) return;
     const unsigned state_slot = p.sidx[seq * p.sidx_ld];
     c.x += bos * x_pitch;
-    gdn_conv_recurrent_direct_body<Heads, false>(p, c, nullptr, bos, cv_slot, state_slot);
+    // Both blocks of a Q/K group see the same row guard above and use
+    // one counter private to that sequence, independent of the cache slot.
+    if constexpr (PerHead) arrivals += seq * (Heads / kGdnB1Group);
+    gdn_conv_recurrent_direct_body<Heads, PerHead>(p, c, arrivals, bos, cv_slot, state_slot);
 }
 
 // Both V heads of one Q/K group share a workgroup and own their convolution history.

@@ -19679,8 +19679,18 @@ TEST(qwen4exp_cdna2_packed_tp2_preserves_shards_and_dispatches_the_matching_view
         const auto& gdn = layers[0].gdn;
         const auto& attn = layers[3].attn;
         REQUIRE(gdn.op_input_ab != 0);
+        REQUIRE(gdn.op_ab != 0);
+        CHECK_EQ(pint(b.op_of(gdn.op_ab), "N"), 32);
+        CHECK_EQ(pint(b.op_of(gdn.op_ab), "K"), 2048);
+        CHECK_EQ(pint(b.op_of(gdn.op_input_ab), "ab_n"), 32);
+        CHECK_EQ(pint(b.op_of(gdn.op_input_ab), "N"), 6144);
+        CHECK_EQ(gdn.out.N, 2048);
+        CHECK_EQ(gdn.out.K, 2048);
         REQUIRE(gdn.op_cr_prefetch != 0);
-        CHECK_EQ(pint(b.op_of(gdn.op_cr_prefetch), "bytes"), 1024 * 1024);
+        REQUIRE(gdn.op_cr_direct_batch != 0);
+        CHECK_EQ(gdn.cr_direct_batch_rows, 65);
+        CHECK_EQ(pint(b.op_of(gdn.op_cr_direct_batch), "q_len"), 1);
+        CHECK_EQ(pint(b.op_of(gdn.op_cr_prefetch), "bytes"), 4 * 1024 * 1024);
         CHECK_EQ(pint(b.op_of(gdn.op_cr_prefetch), "blocks"), 16);
         CHECK_EQ(gdn.out.uses_packed(128), mode == Served);
         CHECK(!gdn.out.uses_packed(129));
@@ -19708,11 +19718,22 @@ TEST(qwen4exp_cdna2_packed_tp2_preserves_shards_and_dispatches_the_matching_view
             CHECK_EQ(pint(op, "mfma_banked"), 1);
             CHECK_EQ(pint(op, "nt"), x == &gdn.in ? 0 : 1);
         }
-        for (int rows : { 1, 2, 4, 5, 16, 32, 33, 64, 65 }) {
+        for (int rows : { 1, 2, 4, 5, 8, 15, 16, 17, 18, 32, 33, 64, 65 }) {
             const auto k = kit(b, std::vector<int>(rows, 1), {});
-            const auto ctx = step_qwen4exp(b, &k->b, rank, 2, true);
+            // The fixture supplies an acceptance vector by default. Only
+            // independent single-token sequences may use direct recurrence.
+            if (rows > 1) {
+                const auto rollback = step_qwen4exp(b, &k->b, rank, 2, true);
+                CHECK(issue_index(rollback, gdn.op_cr_direct_batch) < 0);
+                CHECK(issue_index(rollback, gdn.op_cr) >= 0);
+            }
+            RadBatch ordinary = k->b;
+            ordinary.num_accepted = nullptr;
+            const auto ctx = step_qwen4exp(b, &ordinary, rank, 2, true);
             CHECK_EQ(issue_index(ctx, gdn.op_input_ab) >= 0, rows <= 4);
+            CHECK_EQ(issue_index(ctx, gdn.op_ab) >= 0, rows > 4);
             CHECK_EQ(issue_index(ctx, gdn.op_cr_prefetch) >= 0, rows == 1);
+            CHECK_EQ(issue_index(ctx, gdn.op_cr_direct_batch) >= 0, rows > 1);
             for (const auto* x : projections) {
                 const bool fused = x == &gdn.in && rows <= 4;
                 const int hi = x == &gdn.in ? 32 : 64;

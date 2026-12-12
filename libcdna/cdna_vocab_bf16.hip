@@ -486,6 +486,34 @@ logits_skinny_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict_
     }
 }
 
+#if defined(RAD_CDNA2)
+// With only 32 columns the 128-column LDS tile leaves three quarters of
+// the waves idle. Each wave can instead load a full 16x16 tile directly.
+// Preserve both K fragments and their order from gemm_mfma_kernel.
+__global__ void gdn_ab_mfma(const uint16_t* __restrict__ a, const uint16_t* __restrict__ w,
+                            uint16_t* __restrict__ y, int m, int k, int64_t lda, int64_t ldy)
+{
+    const int lane = threadIdx.x, r = lane % 16, g = lane / 16;
+    const int first = blockIdx.y * 16, col = blockIdx.x * 16 + r;
+    const auto* x = a + (first + r < m ? first + r : first) * lda + g * 8;
+    const auto* b = w + int64_t(col) * k + g * 8;
+    v4float acc{};
+#pragma unroll 16
+    for (int j = 0; j < k; j += 32) {
+        const uint4 av = *(const uint4*)(x + j), bv = *(const uint4*)(b + j);
+        acc = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(av.x, av.y)),
+                               __builtin_bit_cast(cdna2_bf16x4, make_uint2(bv.x, bv.y)), acc);
+        acc = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(av.z, av.w)),
+                               __builtin_bit_cast(cdna2_bf16x4, make_uint2(bv.z, bv.w)), acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = first + 4 * g + i;
+        if (row < m) y[row * ldy + col] = f32_to_bf16(acc[i]);
+    }
+}
+#endif
+
 template <bool YF32>
 int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_ld, int sk, int kb,
                 int nt, long stream, const HeadQ* hq = nullptr, int alu = 1)
@@ -523,6 +551,13 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
     if (!wq && (M <= kSkinnyArmMax || M <= skinny_max)) {
         cdna2_small_bf16<YF32>(x, w, y, M, N, K, x_ld, y_ld, nt != 0, s);
         return hipGetLastError() == hipSuccess ? 0 : -4;
+    }
+    if constexpr (!YF32) {
+        if (!wq && cdna2_gdn_ab(M, N, K)) {
+            CDNA_KLAUNCH(gdn_ab_mfma, dim3(N / 16, (M + 15) / 16), dim3(kWave),
+                         s, x, w, static_cast<uint16_t*>(y), M, K, x_ld, y_ld);
+            return hipGetLastError() == hipSuccess ? 0 : -4;
+        }
     }
 #endif
     if (M <= kSkinnyArmMax) {

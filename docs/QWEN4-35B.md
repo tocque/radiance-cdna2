@@ -70,9 +70,9 @@ Leave the variable unset to enable the tuned defaults.
 | `router` | Stable scatter for 128 local experts. Uses one wave for one row with up to 256 experts and top-k up to 8, and per-expert token masks for top-8 batches in the combined router operation |
 | `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
 | `hc-scalar-local-flags` | Peer notification with local polling for single-row BF16 HC collectives with width 2048 and four residual streams on double-buffered MI250 TP2 and TP4 groups. Payloads are read from peer staging |
-| `gdn-fused-b1` | Single-row, non-speculative BF16 GDN convolution and recurrence in one dispatch for the Qwen4 TP2 and TP4 head layouts with FP32 recurrence state. Preserves the BF16 rounding between the two operations |
+| `gdn-fused-b1` | Direct BF16 GDN convolution and recurrence for single-token sequences with FP32 state. Enabled by default for Qwen4-35B TP2 batches and TP4 single rows. Preserves the BF16 rounding between the two operations |
 | `gdn-input-ab` | Qwen4 combines the plain BF16 QKVZ and a/b projections in one dispatch for up to four rows |
-| `gdn-per-head` | Uses one workgroup per value head on the eligible `gdn-fused-b1` path, with private counters bound to the model's execution stream |
+| `gdn-per-head` | Uses one workgroup per value head on the eligible `gdn-fused-b1` path, with a counter per sequence and Q/K group bound to the model's execution stream |
 | `lm-head-b1` | Plain BF16 single-row vocabulary projection at width 2048. Preloads the activation, uses a fixed-width reduction and streams the weights independently of the `gemm` variant |
 | `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for up to 57 token rows. Keeps the two BF16 projection roundings and requires `moe` |
 
@@ -306,7 +306,8 @@ alternate paths for benchmarking BF16 serving on a same-MI250 TP2 pair.
 | --- | --- |
 | `PACKED_MAX_ROWS` | Upper bound for packed projections and, with `PACKED_LM_HEAD=1`, the packed vocabulary head. The kernels tile M in groups of 16. |
 | `SKINNY_MAX_ROWS`, `ROWSPLIT_MAX_ROWS`, `LM_HEAD_MAX_ROWS` | Extend canonical BF16 skinny MFMA, narrow row-split GEMM, and the one-row vocabulary kernel tiled along M. |
-| `GDN_INPUT_AB_MAX_ROWS`, `GDN_DIRECT_MAX_ROWS` | Extend fused input plus a/b projection and direct recurrence. The recurrence uses independent single-token sequences. |
+| `GDN_INPUT_AB_MAX_ROWS`, `GDN_DIRECT_MAX_ROWS` | Bound the fused QKVZ and a/b projection and the direct convolution and recurrence path independently. |
+| `GDN_AB_MAX_ROWS` | Bound the standalone BF16 a/b specialization for N=32 and K=2048. The default is 6656 rows. Set to 0 for the original GEMM dispatch. |
 | `ATTN_KV=0` | Disable the joint K/V launch. The two canonical GEMMs again follow the shared skinny and row-split settings. |
 | `QSA_WPT=0` | Issue the QSA work list, block keys and tail updates separately. See [QSA](QSA.md). |
 | `ATTN_KV_FIRST_MAX_ROWS`, `QSA_DEFER_MAX_ROWS`, `QK_FUSE_MAX_ROWS` | Set the KV-first, deferred QSA key, and fused QK/RoPE row bounds. |
@@ -326,10 +327,37 @@ per matrix for N up to 1024, or 768 tiles for wider matrices. That covers
 M up to 896 for N=256 on the 35B TP2 model. Larger steps, packed K/V
 views and K/V LoRA targets keep the existing projections.
 
+### CDNA2 GDN at TP2
+
+The fused QKVZ and a/b projection still takes priority through four rows.
+Standalone a/b uses two rows per workgroup at M=3–16 and one wave per
+16×16 tile above 16 through the configured limit. Explicit extensions of
+`ROWSPLIT_MAX_ROWS` or `SKINNY_MAX_ROWS` take priority above 16.
+The a/b limit does not select the wider attention K/V projections.
+
+Packed QKVZ with eight K splits reuses weight fragments across two
+16-row tiles above 16 rows. Packed GDN output with four K splits uses
+fixed K=2048 above four rows and two tiles above 64 rows. These changes
+preserve the packed row ranges and accumulation order.
+
+For Qwen4-35B BF16 at TP2, multiple independent single-token decode
+sequences use the direct convolution and recurrence path up to the configured
+batch and sequence limits. Mixed batches can use it for the decode prefix.
+Speculative verification, accepted-prefix replay and multi-token sequences
+keep the staged update. Set `RADIANCE_CDNA2_GDN_DIRECT_MAX_ROWS=1`
+to restore the staged multi-sequence path.
+
+The TP2 per-head implementation reserves 32 bytes per sequence in each
+eligible instance. A second stream or insufficient counter capacity
+falls back to one workgroup per Q/K group. In prefill, independent
+eight-token convolution tiles share the original 64-token scan boundary.
+Only the first tile of a sequence updates its convolution history.
+
 ### CDNA2 weight prefetch
 
 For single-row BF16 GDN decode without speculation, the per-head recurrence
-prefetches the first 1 MiB of the output projection with 16 extra workgroups.
+uses 16 extra workgroups to prefetch the first 4 MiB of the Qwen4-35B TP2
+output projection. Other layouts retain the 1 MiB default.
 `RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES` and
 `RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS` control that work. Set the byte
 count to 0 to disable it. The server option `--weight-prefetch off` disables

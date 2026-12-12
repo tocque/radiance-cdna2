@@ -730,18 +730,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         GdnQ::Config& gc = m.gcfg;
         gc.fuse_input_ab = true;
         gc.input_ab_max_rows = row_env("RADIANCE_CDNA2_GDN_INPUT_AB_MAX_ROWS", gc.input_ab_max_rows);
-        gc.direct_recurrent_max_rows =
-            row_env("RADIANCE_CDNA2_GDN_DIRECT_MAX_ROWS", gc.direct_recurrent_max_rows);
-        gc.packed_out = packed_projections;
-        if (!ctx->weight_prefetch_off && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
-            // An explicit standalone request keeps its own launch strategy. A fused
-            // byte override takes precedence, including zero to turn fusion off.
-            const bool standalone = std::getenv("RADIANCE_CDNA2_PREFETCH_GDN_BYTES") != nullptr;
-            gc.fused_prefetch_bytes = prefetch_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES",
-                                                   standalone ? 0 : 1024 * 1024);
-            const int64_t blocks = prefetch_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS", 16);
-            gc.fused_prefetch_blocks = blocks > 0 ? blocks : 16;
-        }
         const int64_t nk = meta_int2(meta, "qwen4exp.ssm.key_head_count",
                                      "linear_num_key_heads", 0);
         const int64_t nv = meta_int2(meta, "qwen4exp.ssm.value_head_count",
@@ -795,6 +783,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             int s;
             if ((s = divide_or_fail(nk, g.world, "linear_num_key_heads",   &gc.n_head_k)) < 0) return s;
             if ((s = divide_or_fail(nv, g.world, "linear_num_value_heads", &gc.n_head_v)) < 0) return s;
+        }
+
+        // On CDNA2 the TP2 single-token path keeps the BF16 convolution
+        // result on chip. GdnQ still checks sequence lengths and rollback.
+        const bool direct_tp2 = cdna2 && g.world == 2 && g.n_embd == 2048 &&
+            gc.n_head_k == 8 && gc.n_head_v == 16 && gc.head_k == 128 &&
+            gc.head_v == 128 && gc.conv_width == 4;
+        gc.direct_recurrent_max_rows =
+            row_env("RADIANCE_CDNA2_GDN_DIRECT_MAX_ROWS",
+                    direct_tp2 ? g.max_seqs : gc.direct_recurrent_max_rows);
+        gc.packed_out = packed_projections;
+        if (!ctx->weight_prefetch_off && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
+            // An explicit standalone request keeps its own launch strategy. A fused
+            // byte override takes precedence, including zero to turn fusion off.
+            const bool standalone = std::getenv("RADIANCE_CDNA2_PREFETCH_GDN_BYTES") != nullptr;
+            gc.fused_prefetch_bytes = prefetch_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES",
+                                                   standalone ? 0 : (direct_tp2 ? 4 : 1) * 1024 * 1024);
+            const int64_t blocks = prefetch_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS", 16);
+            gc.fused_prefetch_blocks = blocks > 0 ? blocks : 16;
         }
     }
 
