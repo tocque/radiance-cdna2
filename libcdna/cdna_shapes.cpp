@@ -11,6 +11,8 @@
 #include "rad_sample.h"
 #ifdef RAD_CDNA2
 #include "rad_cdna2_moe_limits.h"
+#include "cdna2_attn_kv.h"
+#include "cdna2_qsa.h"
 #endif
 
 static inline const char* cdna_pgets(const RadParam* p, int n_p, const char* k)
@@ -38,6 +40,37 @@ inline int64_t cdna_scale_groups(int64_t n, int64_t group)
 extern "C" {
 
 #ifdef RAD_CDNA2
+int cdna2_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "n", 0);
+    const int64_t ring = pi(p, n_p, "ring", 0), seqs = pi(p, n_p, "seqs", 1);
+    const int64_t work = pi(p, n_p, "work", 0);
+    if (m <= 0 || (n != 128 && n != 256) || pi(p, n_p, "ratio", 0) != 4 ||
+        ring < 4 || seqs <= 0 || work < seqs) return RAD_E_UNSUPPORTED;
+    // Synthetic sequences have independent writable pages and tail slots.
+    const int64_t span = 1 + (m - 1) / seqs;
+    const int64_t blocks = 1 + (span - 1) / 4;
+    auto pos = opd_idx(m, 0, span, -1, RAD_OPD_F_IDX_SEQ_POS);
+    pos.fill_chunk = seqs;
+    const char* mode = cdna_pgets(p, n_p, "mode");
+    const bool mc = mode && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope"));
+    const RadOpdDesc list[] = {
+        opd(RAD_BF16, m, n),
+        pos,
+        opd_idx(seqs + 1, 0, m + 1, -1, RAD_OPD_F_IDX_CU),
+        opd(RAD_BF16, seqs, 1, ring, n),
+        opd_idx(seqs, 1, seqs, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(seqs, blocks, blocks * seqs, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd(RAD_F32, n),
+        mc ? opd_idx(3, m, span) : opd_none(),
+        opd(RAD_I32, work),
+        mc ? opd(RAD_I32, work, 3) : opd(RAD_I32, work),
+        opd(RAD_I32, seqs),
+        opd(RAD_BF16, blocks * seqs, n),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
 int cdna2_shape_gemm_packed_silu(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);
@@ -53,6 +86,17 @@ int cdna2_shape_logits_packed(const RadParam* p, int n_p, int operand, RadOpdDes
     const int rc = cdna_shape_gemm_nt(p, n_p, operand, out);
     if (rc == RAD_OK && operand == 2) out->dtype = RAD_F32;
     return rc;
+}
+
+int cdna2_shape_attn_kv(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);
+    if (m < 1 || m > 16 * 65535 || k != 2048 || n < 16 || n > 8192 || n % 16 ||
+        (m <= 16 && n >= 512) || dt_act(p, n_p, "dtype") != RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {opd(RAD_BF16, m, k), opd(RAD_BF16, n, k), opd(RAD_BF16, n, k),
+                               opd(RAD_BF16, m, n), opd(RAD_BF16, m, n)};
+    RAD_SHAPE_PICK(list);
 }
 
 int cdna_shape_gdn_input_ab(const RadParam* p, int n_p, int operand, RadOpdDesc* out)

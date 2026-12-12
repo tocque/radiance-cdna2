@@ -16,6 +16,7 @@
 #include "cdna_launch.h"
 #if defined(RAD_CDNA2)
 #include "cdna2_small_bf16.h"
+#include "cdna2_attn_kv.h"
 #endif
 
 namespace {
@@ -594,6 +595,103 @@ gemm_nt_bias_t128_kernel(const uint16_t* __restrict__ A, const uint16_t* __restr
 }
 
 }  // namespace
+
+#if defined(RAD_CDNA2)
+namespace {
+
+struct KvProjection {
+    const uint16_t* w;
+    uint16_t* y;
+    int64_t ld;
+};
+
+/* Keep the original 256-way K split at decode heights. Sharing each load across
+ * four rows leaves enough workgroups for both matrices without a long chain of
+ * reductions or any change to the order in which a row is rounded. */
+template<int Rows>
+__global__ void __launch_bounds__(256)
+attn_kv_rowsplit(const uint16_t* __restrict__ x, KvProjection k, KvProjection v, int m, int64_t ld)
+{
+    const auto p = blockIdx.z ? v : k;
+    const int r = blockIdx.y * Rows;
+    __shared__ float red[4][Rows];
+    gemm_rowsplit_body<Rows, 0, 256>(x + r * ld, p.w, p.y + r * p.ld,
+                                     min(m - r, Rows), blockIdx.x, 2048, ld, p.ld, red);
+}
+
+/* The tiled GEMM assigns as few as two workgroups to each narrow matrix.
+ * Instead, a wave reads the two K=16 fragments of a 16x16 output tile directly.
+ * Preserve the K permutation inside each 32-element panel of gemm_mfma_kernel:
+ * lane group g loads [8*g,8*g+8), low halves first, then high halves. */
+__global__ void __launch_bounds__(64)
+attn_kv_mfma(const uint16_t* __restrict__ x, KvProjection k, KvProjection v, int m, int64_t ld)
+{
+    const auto p = blockIdx.z ? v : k;
+    const int r = threadIdx.x % 16, g = threadIdx.x / 16;
+    const int row = blockIdx.y * 16, col = blockIdx.x * 16 + r;
+    const auto* a = x + min(row + r, m - 1) * ld + g * 8;
+    const auto* b = p.w + int64_t(col) * 2048 + g * 8;
+    v4float acc{};
+#pragma unroll 32
+    for (int i = 0; i < 2048; i += 32) {
+        const uint4 av = *reinterpret_cast<const uint4*>(a + i);
+        const uint4 bv = *reinterpret_cast<const uint4*>(b + i);
+        acc = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(av.x, av.y)),
+                               __builtin_bit_cast(cdna2_bf16x4, make_uint2(bv.x, bv.y)), acc);
+        acc = cdna2_mfma_bf16(__builtin_bit_cast(cdna2_bf16x4, make_uint2(av.z, av.w)),
+                               __builtin_bit_cast(cdna2_bf16x4, make_uint2(bv.z, bv.w)), acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int dst = row + 4 * g + i;
+        if (dst < m) p.y[dst * p.ld + col] = f32_to_bf16_nb(acc[i]);
+    }
+}
+}  // namespace
+
+extern "C" int cdna2_rad_attn_kv(const RadArgs* args, RadStream stream)
+{
+    const int64_t n = cdna_geti_or(args, "N", 0);
+    if (n < 16 || n > 8192 || n % 16 || cdna_geti_or(args, "K", 0) != 2048)
+        return CDNA_NO(RAD_E_SHAPE);
+    const RadTensor* x = cdna_opt(args, 0);
+    if (!cdna_p(x)) return CDNA_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
+    long long m = 0;
+    const int64_t ld = cdna_rows_pitch(x, 2048, &m);
+    if (ld < 2048 || ld % 8) return CDNA_NO(RAD_E_STRIDE);
+    if (!cdna_aligned(x->data, 16)) return CDNA_NO(RAD_E_ALIGN);
+    if (m < 1 || m > 16 * 65535 || (m <= 16 && n >= 512)) return CDNA_NO(RAD_E_SHAPE);
+    KvProjection kv[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto* w = cdna_opt(args, 1 + i);
+        const auto* y = cdna_opt(args, 3 + i);
+        if (!cdna_p(w) || !cdna_p(y)) return CDNA_NO(RAD_E_INVAL);
+        if (w->dtype != RAD_BF16 || y->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
+        if (cdna_numel(w) < n * 2048 || !cdna_contig(w)) return CDNA_NO(RAD_E_STRIDE);
+        if (!cdna_aligned(w->data, 16)) return CDNA_NO(RAD_E_ALIGN);
+        long long rows = 0;
+        const int64_t pitch = cdna_rows_pitch(y, n, &rows);
+        if (pitch < n || rows != m) return CDNA_NO(RAD_E_STRIDE);
+        kv[i] = {static_cast<const uint16_t*>(w->data), static_cast<uint16_t*>(y->data), pitch};
+    }
+    const auto* a = static_cast<const uint16_t*>(x->data);
+    const hipStream_t s = (hipStream_t)stream;
+    const auto k = kv[0], v = kv[1];
+    if (m > 16) {
+        CDNA_KLAUNCH(attn_kv_mfma, dim3(n / 16, (m + 15) / 16, 2), dim3(64), s,
+                     a, k, v, (int)m, ld);
+    } else if (m == 1) {
+        CDNA_KLAUNCH(attn_kv_rowsplit<1>, dim3(n, 1, 2), dim3(256), s, a, k, v, (int)m, ld);
+    } else if (m == 2) {
+        CDNA_KLAUNCH(attn_kv_rowsplit<2>, dim3(n, 1, 2), dim3(256), s, a, k, v, (int)m, ld);
+    } else {
+        CDNA_KLAUNCH(attn_kv_rowsplit<4>, dim3(n, (m + 3) / 4, 2), dim3(256), s,
+                     a, k, v, (int)m, ld);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+}
+#endif
 
 extern "C" int64_t cdna_rad_gemm_nt_bf16_m16_scratch(const RadArgs* a)
 {

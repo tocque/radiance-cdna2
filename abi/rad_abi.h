@@ -315,6 +315,9 @@ enum {
      * finds a repeat. Additive, as IDX_PREFIX: a tool that does not know the flag draws uniform
      * ids. */
     RAD_OPD_F_IDX_HISTORY = 1u << 4,
+    /* Positions start at zero in each of fill_chunk sequences and advance by
+     * one within the same spans as IDX_CU. Older tools draw ordinary indices. */
+    RAD_OPD_F_IDX_SEQ_POS = 1u << 5,
 };
 
 typedef struct RadOpdDesc {
@@ -324,7 +327,7 @@ typedef struct RadOpdDesc {
 
     uint32_t fill;         /* RAD_FILL_* */
     /* The reset width for GATE_CUMSUM and TRI_LOWER; the history plane's width for
-     * SAMPLE_PARAMS. */
+     * SAMPLE_PARAMS, or the sequence count for IDX_SEQ_POS. */
     int64_t  fill_chunk;
 
     /* RAD_FILL_INDEX only, except that SAMPLE_PARAMS reads `idx_max` as its bitmask plane's row

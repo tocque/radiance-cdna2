@@ -385,6 +385,39 @@ attn_paged_body(const uint16_t* __restrict__ q,
             if (n_keys > 0) compute_page(bi * kBlockSize, n_keys);
             __syncthreads();
         }
+    } else if constexpr (Native) {
+        /* Plain BF16: stage eight contiguous elements at a time. memcpy keeps the
+         * per-row alignment requirement unchanged for pitched KV and head offsets.
+         * Each workgroup still computes in the same 16-key tiles and dot order. */
+        constexpr int packs = HD / 8;
+        constexpr int rows = kBlockSize * packs / kNThreads;
+        static_assert(kBlockSize * packs % kNThreads == 0 && PB % rows == 0);
+        const int first = tid / packs * rows, p = tid % packs;
+        for (int bi = blk_lo; bi < blk_hi; ++bi) {
+            const int k_base = bi * kBlockSize;
+            const int n_keys = tile_keys<PB>(bt_row, bi,
+                                             (kv_cap - k_base < kBlockSize) ? (kv_cap - k_base) : kBlockSize);
+            if (n_keys <= 0) continue;
+            // The rows of a thread share a physical page, even for four-token pages.
+            long long base = 0;
+            if (first < n_keys)
+                base = key_off<PB>(bt_row, bi, first, kv_nb0, kv_nb2) + (long long)h_kv * kv_nb1;
+#pragma unroll
+            for (int j = 0; j < rows; ++j) {
+                const int t = first + j;
+                uint4 k{}, v{};
+                if (t < n_keys) {
+                    const auto* src = (const uint16_t*)kv_cache + base + j * kv_nb2 + p * 8;
+                    __builtin_memcpy(&k, src, sizeof(k));
+                    __builtin_memcpy(&v, src + HD, sizeof(v));
+                }
+                __builtin_memcpy(&sK[t][p * 4], &k, sizeof(k));
+                __builtin_memcpy(&sV[t][p * 4], &v, sizeof(v));
+            }
+            __syncthreads();
+            compute_page(k_base, n_keys);
+            __syncthreads();
+        }
     } else {
     for (int bi = blk_lo; bi < blk_hi; ++bi) {
         const int k_base = bi * kBlockSize;
@@ -469,6 +502,11 @@ attn_paged_body(const uint16_t* __restrict__ q,
  * reaches the chained completion, even when the body has nothing to write. */
 template <int HD, int GQA, int KV_KIND, int PB = kBlockSize, typename Chain = void>
 __global__ void __launch_bounds__(kNThreads)
+#ifdef RAD_CDNA2
+// Without head sharing, the 256-wide BF16 kernel needs three resident waves
+// per SIMD to hide the latency of long page walks on gfx90a.
+__attribute__((amdgpu_waves_per_eu((kNativeBf16Kv<KV_KIND> && HD == 256 && GQA == 1) ? 3 : 1)))
+#endif
 attn_paged_kernel(const uint16_t* __restrict__ q,
                   const void* __restrict__ kv_cache,
                   const int32_t* __restrict__ block_table,

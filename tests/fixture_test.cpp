@@ -423,6 +423,79 @@ TEST(a_cumulative_length_operand_is_the_batch_shape_not_a_draw) {
     for (size_t i = 1; i < v.size(); ++i) CHECK(v[i] >= v[i - 1]);
 }
 
+/* The QSA block-key gather takes the endpoints to describe a contiguous chunk.
+ * Independent random positions could leave a long prefill with no work at all. */
+TEST(qsa_positions_complete_the_expected_blocks_on_record_and_replay) {
+    RadKernelInfo row{};
+    row.opd_shape = [](const RadParam* p, int np, int k, RadOpdDesc* out) {
+        const auto m = rad_param_geti(p, np, "M", 0);
+        const auto s = rad_param_geti(p, np, "seqs", 0);
+        out->dtype = RAD_I32;
+        out->rank = 1;
+        out->shape[0] = k == 0 ? m : s + 1;
+        out->fill = RAD_FILL_INDEX;
+        out->flags = k == 0 ? RAD_OPD_F_IDX_SEQ_POS : RAD_OPD_F_IDX_CU;
+        out->fill_chunk = k == 0 ? s : 0;
+        return (int)RAD_OK;
+    };
+    struct Point { int m, seqs, blocks; };
+    for (const Point pt : {Point{512, 1, 128}, {512, 16, 128}, {511, 3, 126}, {3, 5, 0}}) {
+        Geometry g;
+        g.set_i("M", pt.m);
+        g.set_i("seqs", pt.seqs);
+        std::vector<OpdShape> sh;
+        REQUIRE_EQ(rad_operand_shapes_hook(&row, g, 2, &sh), RAD_OK);
+        Kfixture fx;
+        auto& c = fx.cases.emplace_back();
+        c.op = "qsa_work_bkey_tail";
+        c.m = pt.m;
+        for (const auto& shape : sh) {
+            auto& d = c.opd.emplace_back();
+            d.role = RAD_OPD_IN;
+            d.dtype = shape.dtype;
+            d.shape = shape.shape;
+            d.is_index = shape.is_index;
+            d.idx_cu = shape.idx_cu;
+            d.fill = shape.fill;
+            d.fill_chunk = shape.fill_chunk;
+        }
+        const auto pos = draw_f32(c.opd, 0, c.m, 1);
+        const auto cu = draw_f32(c.opd, 1, c.m, 2);
+        int blocks = 0;
+        for (int s = 0; s < pt.seqs; ++s) {
+            const int lo = (int)cu[s], hi = (int)cu[s + 1];
+            REQUIRE_EQ(lo, s * pt.m / pt.seqs);
+            REQUIRE_EQ(hi, (s + 1) * pt.m / pt.seqs);
+            for (int t = lo; t < hi; ++t) CHECK_EQ((int)pos[t], t - lo);
+            if (hi > lo) blocks += ((int)pos[hi - 1] + 1) / 4 - (int)pos[lo] / 4;
+        }
+        CHECK_EQ(blocks, pt.blocks);
+        const auto path = radtest::tmp_path("seq_pos.rkb");
+        REQUIRE_EQ(fx.save(path), RAD_OK);
+        Kfixture loaded;
+        REQUIRE_EQ(loaded.load(path), RAD_OK);
+        REQUIRE_EQ(loaded.version, 7u);
+        const auto& re = loaded.cases[0];
+        CHECK(draw_f32(re.opd, 0, re.m, 3) == pos);
+        CHECK(draw_f32(re.opd, 1, re.m, 4) == cu);
+        const uint32_t old = 6;
+        REQUIRE(poke(path, 4, &old, sizeof old));
+        CHECK_EQ(loaded.load(path), RAD_E_FORMAT);
+    }
+    Geometry g;
+    g.set_i("M", 3);
+    std::vector<OpdShape> sh;
+    for (const int64_t s : {0LL, 1LL + INT32_MAX}) {
+        g.set_i("seqs", s);
+        CHECK_EQ(rad_operand_shapes_hook(&row, g, 1, &sh), RAD_E_SHAPE);
+    }
+    KfOperand d = opd_f32({ 3 }, RAD_OPD_IN, KF_FILL_SEQ_POS);
+    d.is_index = true;
+    d.dtype = RAD_I32;
+    d.fill_chunk = INT32_MAX;
+    CHECK(draw_f32({d}, 0, 3, 0) == std::vector<float>(3, 0));
+}
+
 /* A length operand is the recorded constant. A random context shorter than the query makes causal
  * attention read a nonexistent prefix, and both implementations agree on garbage. */
 TEST(a_length_operand_is_the_constant_it_was_recorded_with) {
@@ -640,7 +713,7 @@ TEST(a_fixture_survives_a_save_and_a_load) {
 
     Kfixture rd;
     CHECK_OK(rd.load(path));
-    CHECK_EQ(rd.version, fx.version);
+    CHECK_EQ(rd.version, 6u);  // no v7 fill in this recording
     CHECK_EQ(rd.source, fx.source);
     CHECK_EQ(rd.oracle, fx.oracle);
     CHECK_EQ(rd.recorded, fx.recorded);
@@ -1835,6 +1908,13 @@ TEST(a_fixture_with_an_impossible_operand_is_refused) {
     { KfOperand d = good; d.ref_n = 33; bads.push_back({ "ref_n unlike the shape", d }); }
     { KfOperand d = good; d.sketch.assign(5, 0.0); bads.push_back({ "a sketch of 5", d }); }
     { KfOperand d = good; d.fill = 77; bads.push_back({ "fill 77", d }); }
+    for (const int64_t s : {0LL, 1LL + INT32_MAX}) {
+        KfOperand d = opd_f32({ 3 }, RAD_OPD_IN, KF_FILL_SEQ_POS);
+        d.is_index = true;
+        d.dtype = RAD_I32;
+        d.fill_chunk = s;
+        bads.push_back({ "invalid sequence count", d });
+    }
     {
         KfOperand d = fp8_weight(256, 384, { "codes", "scale" });
         d.sel_rows[1] = 0;
@@ -1982,7 +2062,8 @@ TEST(a_law_newer_than_its_file_or_unknown_to_the_reader_is_refused) {
     CHECK_EQ(fx.load(one_input_fixture(5, KF_FILL_SAMPLE_PARAMS, 0)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(5, KF_FILL_NORMAL, 1 | 16)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_NORMAL, 1 | 32)), RAD_E_FORMAT);
-    CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_SAMPLE_PARAMS + 1, 0)), RAD_E_FORMAT);
+    CHECK_EQ(fx.load(one_input_fixture(6, KF_FILL_SEQ_POS, 0)), RAD_E_FORMAT);
+    CHECK_EQ(fx.load(one_input_fixture(7, KF_FILL_SEQ_POS + 1, 0)), RAD_E_FORMAT);
     CHECK_EQ(fx.load(one_input_fixture(KF_VERSION + 1, KF_FILL_NORMAL, 0)), RAD_E_FORMAT);
 }
 

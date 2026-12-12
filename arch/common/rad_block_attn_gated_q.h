@@ -141,6 +141,8 @@ struct AttnGatedQ {
     /* The most rows of a decode step whose k and v projections are issued in front of the q|gate
      * projection (step()); 0, the default, keeps the declared order on every step. */
     int64_t    kv_first_rows = 0;
+    rad_op     op_kv_proj = 0;
+    int64_t    kv_proj_lo = 0, kv_proj_hi = 0;
     NormQuant nq_h{};
 
     rad_op     op_fused = 0;                                 /* qk_norm_rope_gate, if it resolves */
@@ -483,12 +485,33 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                             RAD_SHARD_ROW, grp_layer(l), { src.v }, w.h, w.v,
                             0, {}, kv_span_lo, kv_span_hi));
 
+    const bool kv_lora = (src.k && rad_lora_source_targeted(b, src.k)) ||
+                         (src.v && rad_lora_source_targeted(b, src.v));
+    /* Keep both canonical weights and both output buffers. The joint launch
+     * changes neither the sharding nor the following QK norm and KV store. */
+    const char* kv_mode = std::getenv("RADIANCE_CDNA2_ATTN_KV");
+    if ((!kv_mode || !std::strcmp(kv_mode, "1")) && !kv_lora && kp.bf16 && vp.bf16 &&
+        kp.w_dtype == RAD_BF16 && vp.w_dtype == RAD_BF16 && g.act_dtype == RAD_BF16 && g.n_embd == 2048 &&
+        kv_dim >= 16 && kv_dim % 16 == 0 && rad_op_declared(b, "attn_kv_proj")) {
+        // M <= 16 uses the canonical row-split reduction only for N < 512.
+        // Each 16x16 MFMA tile rereads its inputs. On gfx90a the tiled GEMM
+        // catches up earlier on wide weights. Count tiles per matrix.
+        const int64_t tiles = kv_dim <= 1024 ? 896 : 768;
+        kv_proj_lo = kv_dim < 512 ? 1 : 17;
+        kv_proj_hi = std::min<int64_t>(g.max_tok, 16 * (tiles / (kv_dim / 16)));
+        if (kv_proj_lo <= kv_proj_hi) {
+            const rad_op h = RAD_OP_OPT(b, "attn_kv_proj",
+                RAD_PARAMS(RAD_RANGE("M", kv_proj_lo, kv_proj_hi), RAD_INT("N", kv_dim),
+                           RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
+                RAD_WEIGHTS(kp.w, vp.w));
+            if (h && rad_op_resolved(b, h)) op_kv_proj = rw(b, h, {w.h.x}, {w.k, w.v});
+        }
+    }
+
     /* Fuse plain rotated int8 (i8a8h, group 128) qg, k and v into one gemm_nt_q_multi launch at
      * M <= kMultiMaxM where served and no runtime LoRA adapter targets any of the three sources.
      * The three projections stay declared above for M > kMultiMaxM or when the probe declines. */
-    const bool qkv_lora = (src.qg && rad_lora_source_targeted(b, src.qg)) ||
-                          (src.k  && rad_lora_source_targeted(b, src.k)) ||
-                          (src.v  && rad_lora_source_targeted(b, src.v));
+    const bool qkv_lora = kv_lora || (src.qg && rad_lora_source_targeted(b, src.qg));
     if (!qkv_lora && w.h.q8_fed && w.h.q8_rot &&
         w.h.g8 == RAD_SCALE_GROUP && (g.n_embd % RAD_SCALE_GROUP) == 0 &&
         (qg_dim % 16) == 0 && (kv_dim % 16) == 0 &&
@@ -956,6 +979,13 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
                     brows(w.qg, T), brows(w.k, T), brows(w.v, T),
                     RAD_NONE, RAD_NONE);
+    } else if (op_kv_proj && T >= kv_proj_lo && T <= kv_proj_hi &&
+               !kp.uses_packed(T) && !vp.uses_packed(T)) {
+        const bool first = T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE;
+        if (!first) qg.step(c, w.h, w.qg, T);
+        RAD_ISSUE_N(c, op_kv_proj, T, brows(w.h.x, T), RAD_W(kp.w), RAD_W(vp.w),
+                    brows(w.k, T), brows(w.v, T));
+        if (first) qg.step(c, w.h, w.qg, T);
     } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);

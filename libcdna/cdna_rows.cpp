@@ -12,7 +12,9 @@
 
 #ifdef RAD_CDNA2
 #include "cdna2_variants.h"
+#include "cdna2_qsa.h"
 #include "rad_cdna2_moe_limits.h"
+#include "cdna2_attn_kv.h"
 
 static constexpr char kPluginName[] = "libcdna2";
 static constexpr char kPluginDescription[] =
@@ -103,6 +105,19 @@ static const RadConstraint cGdnConvRecurrentPrefetch[] = {
 #endif
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
 #ifdef RAD_CDNA2
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_IN("dtype", "bf16"), C_GE("n", 128), C_LE("n", 256), C_DIV("n", 128),
+    C_EQ("ratio", 4), C_GE("ring", 4), C_GE("work", 1),
+    C_GE("rotary_dim", 0), C_LE("rotary_dim", 256), C_DIV("rotary_dim", 2),
+};
+static const RadKernelInfo kQsaWorkBkeyTail = ROW_DEV_NOTUNE(
+    "qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+    "QSA work list, pooled and rotated block keys, and alias-free tail updates",
+    "ratio 4, n = 128 or 256, even rotary width up to n",
+    "bf16 raw keys, tail and block keys, f32 gain, i32 tables",
+    CDNA_PRIO_ONLY, cQsaWorkBkeyTail, cdna2_rad_qsa_work_bkey_tail,
+    nullptr, nullptr, nullptr, cdna2_shape_qsa_work_bkey_tail);
+
 static const RadConstraint cCdna2GemmPackedSilu[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16 * 65535), C_GE("N", 32), C_DIV("N", 32),
     C_EQ("K", 2048),
@@ -182,6 +197,14 @@ static const RadConstraint cGemmM16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16), C_DIV("K", 8), C_GE("N", 1)
 };
 #ifdef RAD_CDNA2
+static const RadConstraint cAttnKvProj[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16 * 65535), C_EQ("K", 2048),
+    C_GE("N", 16), C_DIV("N", 16), C_LE("N", 496)
+};
+static const RadConstraint cAttnKvProjWide[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 17), C_LE("M", 16 * 65535), C_EQ("K", 2048),
+    C_GE("N", 512), C_DIV("N", 16), C_LE("N", 8192)
+};
 static const RadConstraint cGdnInputAb[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_GE("K", 8), C_DIV("K", 8),
     C_GE("N", 512), C_GE("ab_n", 5), C_LE("ab_n", 511)
@@ -600,6 +623,18 @@ static const RadKernelInfo kKernels[] = {
       "i8 q, f32 scale, bf16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDequantI8), NOTUNE,
       nullptr, nullptr, cdna_rad_dequant, nullptr, nullptr, nullptr, cdna_shape_dequant },
+#ifdef RAD_CDNA2
+    ROW_DEV_NOTUNE("attn_kv_proj_bf16", "attn_kv_proj", "attn",
+        "Attention K and V projections in one launch over two independent weights",
+        "K=2048, N a multiple of 16 below 512",
+        "BF16 input, weights and outputs, FP32 accumulation",
+        CDNA_PRIO_ONLY, cAttnKvProj, cdna2_rad_attn_kv, nullptr, nullptr, nullptr, cdna2_shape_attn_kv),
+    ROW_DEV_NOTUNE("attn_kv_proj_bf16_wide", "attn_kv_proj", "attn",
+        "Attention K and V projections in one launch over two independent weights",
+        "K=2048, M>=17, N a multiple of 16 from 512 to 8192",
+        "BF16 input, weights and outputs, FP32 accumulation",
+        CDNA_PRIO_ONLY, cAttnKvProjWide, cdna2_rad_attn_kv, nullptr, nullptr, nullptr, cdna2_shape_attn_kv),
+#endif
     { "gemm_nt_bf16_m16", "gemm_nt", "gemm",
 #if defined(RAD_CDNA2)
       "a[M,K] @ b[N,K]^T via direct BF16 Wave64 GEMV or native BF16 MFMA",
@@ -1098,7 +1133,7 @@ static const RadKernelInfo* registered_kernels(int& count)
 #ifdef RAD_CDNA2
     static const auto registered = [] {
         struct {
-            RadKernelInfo kernels[NELEM(kKernels)];
+            RadKernelInfo kernels[NELEM(kKernels) + 1];
             int count;
         } selected{};
         // The optional collective rows are consecutive, and GatherAr implies HcAr.
@@ -1111,6 +1146,8 @@ static const RadKernelInfo* registered_kernels(int& count)
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 2];
         if (cdna2_variant_enabled(Cdna2Variant::GdnInputAb))
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 1];
+        const char* wpt = std::getenv("RADIANCE_CDNA2_QSA_WPT");
+        if (!wpt || !std::strcmp(wpt, "1")) selected.kernels[selected.count++] = kQsaWorkBkeyTail;
         return selected;
     }();
     count = registered.count;
@@ -1183,7 +1220,7 @@ extern "C" int rad_kernel_chain(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k || !cdna2_variant_enabled(Cdna2Variant::Chain)) return 0;
-    for (const char* name : { "hc_read_bf16", "hc_write_read_bf16",
+    for (const char* name : { "hc_read_bf16", "hc_write_read_bf16", "qsa_work_bkey_tail_bf16",
                               "attn_paged_bf16_h256_gqa4", "attn_paged_bf16_h256_gqa8",
                               "attn_paged_qrow_bf16_h256_gqa4", "attn_paged_qrow_bf16_h256_gqa8" })
         if (std::strcmp(k->name, name) == 0) return 2;

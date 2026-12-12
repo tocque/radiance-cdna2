@@ -40,10 +40,8 @@ constexpr int64_t KF_REDUCE_BLOCK = 1 << 18;
  * of sqrt(2/32), about 25%. Fixed because it is baked into every recorded file. */
 constexpr int KF_SKETCH = 32;
 
-/* The format version this tree writes. Versions 4 and 5 still load: version 4 lacks the sketch, the
- * prefix fill law and drawn weight tables (KfOperand::undrawn), version 5 the sampler laws (the
- * request-row fill and the token history). */
-constexpr uint32_t KF_VERSION = 6;
+/* Latest readable version. Save as v6 unless the recording needs v7's sequence positions. */
+constexpr uint32_t KF_VERSION = 7;
 
 /* The fill laws, mirroring OpdShape::Fill. Separate because these values are on disk and must not
  * be renumbered. */
@@ -54,6 +52,7 @@ enum {
     KF_FILL_TRI_LOWER = 3,
     KF_FILL_UNIT_ROW = 4,
     KF_FILL_SAMPLE_PARAMS = 5,
+    KF_FILL_SEQ_POS = 6,
 };
 
 /* A geometry key/value, stored typed, so loading needs no type-guessing parser of
@@ -120,7 +119,7 @@ struct KfCase {
 struct Kfixture {
     /* Version 4 carries each weight operand's encoding and selected planes (KfOperand::enc).
      * Version 5 adds the sketch, the prefix fill law and drawn weight tables, version 6 the
-     * sampler laws. Earlier files are refused and must be re-recorded. */
+     * sampler laws and version 7 sequence-local positions. Earlier files are refused. */
     uint32_t    version = KF_VERSION;
     std::string source;        /* the container it was recorded from */
     std::string oracle;        /* the plugin and version that produced the references */
@@ -134,7 +133,7 @@ struct Kfixture {
      * corrupt file must not reach an allocation, and an unknown law must not be drawn as another.
      */
     int load(const std::string& path);
-    /* Writes KF_VERSION whatever `version` holds. */
+    /* The draw laws used by the cases determine the version written. */
     int save(const std::string& path) const;
 };
 

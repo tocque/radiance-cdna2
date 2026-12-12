@@ -307,12 +307,24 @@ alternate paths for benchmarking BF16 serving on a same-MI250 TP2 pair.
 | `PACKED_MAX_ROWS` | Upper bound for packed projections and, with `PACKED_LM_HEAD=1`, the packed vocabulary head. The kernels tile M in groups of 16. |
 | `SKINNY_MAX_ROWS`, `ROWSPLIT_MAX_ROWS`, `LM_HEAD_MAX_ROWS` | Extend canonical BF16 skinny MFMA, narrow row-split GEMM, and the one-row vocabulary kernel tiled along M. |
 | `GDN_INPUT_AB_MAX_ROWS`, `GDN_DIRECT_MAX_ROWS` | Extend fused input plus a/b projection and direct recurrence. The recurrence uses independent single-token sequences. |
+| `ATTN_KV=0` | Disable the joint K/V launch. The two canonical GEMMs again follow the shared skinny and row-split settings. |
+| `QSA_WPT=0` | Issue the QSA work list, block keys and tail updates separately. See [QSA](QSA.md). |
 | `ATTN_KV_FIRST_MAX_ROWS`, `QSA_DEFER_MAX_ROWS`, `QK_FUSE_MAX_ROWS` | Set the KV-first, deferred QSA key, and fused QK/RoPE row bounds. |
 | `MOE_SILU_MAX_ROWS`, `MOE_GEMV_MAX_ROWS` | Select the upper bounds of fused gate/up plus SwiGLU and ordinary routed GEMV independently. |
 | `TP2_REGISTER_AR=0\|1` | Use the previous buffered TP2 reduction and fusion defaults or enable all eligible register tiles. |
 | `HC_WRITE_MAX_ROWS`, `HC_GATHER_MAX_SLOTS`, `HC_LOCAL_FLAGS_MAX_ROWS` | Extend the fused residual write and on-package local-flag collective. |
 | `HC_DOWN_WAVE_MAX_ROWS`, `HC_UP_WAVE_MAX_ROWS` | Try row-wise Wave64 down and up projections for larger HC chunks. |
 | `HC_DOWN_SPLIT_SLICES=8\|16\|32`, `HC_NORM_SPLIT_BATCH=fused` | Compare a fixed split-K geometry and a fused RMSNorm with injection. |
+
+The optional `attn_kv_proj` reads the two canonical BF16 matrices separately
+and writes the same K and V buffers in one launch. It leaves the Q/gate,
+indexer, output and GDN projections independent. K must be 2048 and the local
+projection width N a multiple of 16. At M up to 16, it preserves the
+row-split reduction for N below 512. Above 16 rows it preserves the tiled
+GEMM's MFMA input order. The launch covers up to 896 output tiles of 16×16
+per matrix for N up to 1024, or 768 tiles for wider matrices. That covers
+M up to 896 for N=256 on the 35B TP2 model. Larger steps, packed K/V
+views and K/V LoRA targets keep the existing projections.
 
 ### CDNA2 weight prefetch
 
