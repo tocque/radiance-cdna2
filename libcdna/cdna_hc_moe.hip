@@ -15,6 +15,7 @@
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 #include <string.h>
 
 #include "cdna_plugin.h"
@@ -418,6 +419,77 @@ __device__ __forceinline__ int seq_of(const int32_t* cu, int nseq, int m)
     }
     return lo;
 }
+
+#if defined(RAD_CDNA2)
+/* Give a wave sixteen pages. Four adjacent lanes own the heads of one page.
+ * Keep the serial FMA order within a head and the original head order for
+ * stable top-k. Consecutive queries can reuse the key if they share a table. */
+template<int Rows>
+__device__ __forceinline__ void qsa_score_strip(
+    const uint16_t* q, long long q_ld, const uint16_t* bk, long long bk_ld,
+    const int32_t* bt, long long bt_ld, const int32_t* nc, float* out, long long out_ld,
+    int nb, int m, float rn, int row, int s)
+{
+    const int b = blockIdx.x * 16 + threadIdx.x / 4;
+    if (b >= min(nc[s], nb)) return;
+    const int pg = bt[s * bt_ld + b];
+    const int h = threadIdx.x % 4;
+    float dot[Rows]{};
+    if (pg >= 0) {
+        const auto* key = bk + pg * bk_ld;
+#pragma unroll
+        for (int j = 0; j < 128; j += 8) {
+            uint4 bv;
+            __builtin_memcpy(&bv, key + j, sizeof(bv));
+            const uint32_t k[] = {bv.x, bv.y, bv.z, bv.w};
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                uint4 av;
+                const auto* query = q + min(row + r, m - 1) * q_ld + h * 128;
+                __builtin_memcpy(&av, query + j, sizeof(av));
+                const uint32_t a[] = {av.x, av.y, av.z, av.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    dot[r] = fmaf(__uint_as_float(a[i] << 16), __uint_as_float(k[i] << 16), dot[r]);
+                    dot[r] = fmaf(__uint_as_float(a[i] & 0xffff0000u),
+                                  __uint_as_float(k[i] & 0xffff0000u), dot[r]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const float v = fmaxf(dot[r], 0.0f);
+        const float score = (v + __shfl(v, 1, 4) + __shfl(v, 2, 4) + __shfl(v, 3, 4)) / rn;
+        if (h == 0 && row + r < m)
+            out[(row + r) * out_ld + b] = pg < 0 ? -INFINITY : score;
+    }
+}
+
+template<int Rows>
+__global__ void __launch_bounds__(64)
+qsa_score_wave_kernel(const uint16_t* __restrict__ q, long long q_ld,
+                      const uint16_t* __restrict__ bk, long long bk_ld,
+                      const int32_t* __restrict__ bt, long long bt_ld,
+                      const int32_t* __restrict__ cu, const int32_t* __restrict__ nc,
+                      float* __restrict__ out, long long out_ld, int nb, int nseq, int m, float rn)
+{
+    const int row = blockIdx.y * Rows;
+    if constexpr (Rows > 1) {
+        const int s = seq_of(cu, nseq, row);
+        if (s >= 0 && min(row + Rows, m) <= cu[s + 1]) {
+            qsa_score_strip<Rows>(q, q_ld, bk, bk_ld, bt, bt_ld, nc, out, out_ld, nb, m, rn, row, s);
+            return;
+        }
+    }
+    // A tile can straddle sequences or include inactive rows.
+#pragma unroll 1
+    for (int r = row; r < min(row + Rows, m); ++r) {
+        const int s = seq_of(cu, nseq, r);
+        if (s >= 0) qsa_score_strip<1>(q, q_ld, bk, bk_ld, bt, bt_ld, nc, out, out_ld, nb, m, rn, r, s);
+    }
+}
+#endif
 
 __global__ void __launch_bounds__(256)
 qsa_score_kernel(const uint16_t* __restrict__ q, long long q_ld, const uint16_t* __restrict__ bk,
@@ -1030,6 +1102,25 @@ extern "C" int cdna_rad_qsa_score(const RadArgs* a, RadStream s)
     const long long q_ld = cdna_rows_pitch(q, heads * n, &qrows);
     if (q_ld < heads * n || qrows < M || q_ld % 2 || bk->stride[0] % 2) return CDNA_NO(RAD_E_STRIDE);
     if (!cdna_aligned(q->data, 4) || !cdna_aligned(bk->data, 4)) return CDNA_NO(RAD_E_ALIGN);
+#if defined(RAD_CDNA2)
+    // With at least a full 32-row tile per sequence, the staged path can
+    // reuse all 64 keys across many rows. Up to two tiles it underfills gfx90a.
+    const bool use_staged = M > 2 * kQsRows && M >= kQsRows * nseq;
+    if (heads == 4 && n == 128 && M <= 65535 && !use_staged) {
+        const auto issue = [&](auto rows) {
+            constexpr int height = decltype(rows)::value;
+            const dim3 grid((unsigned)((nb + 15) / 16), (unsigned)((M + height - 1) / height));
+            CDNA_KLAUNCH(qsa_score_wave_kernel<height>, grid, dim3(64), (hipStream_t)s,
+                         (const uint16_t*)q->data, q_ld, (const uint16_t*)bk->data,
+                         (long long)bk->stride[0], (const int32_t*)bt->data, (long long)bt->stride[0],
+                         (const int32_t*)cu->data, (const int32_t*)nc->data, (float*)o->data,
+                         (long long)o->stride[0], (int)nb, (int)nseq, (int)M, sqrtf((float)n));
+        };
+        if (M >= 4 * nseq) issue(std::integral_constant<int, 4>{});
+        else issue(std::integral_constant<int, 1>{});
+        return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+    }
+#endif
     const dim3 g((unsigned)((nb + kQsBlocks - 1) / kQsBlocks), (unsigned)((M + kQsRows - 1) / kQsRows));
     CDNA_KLAUNCH(qsa_score_kernel, g, dim3(256), (hipStream_t)s, (const uint16_t*)q->data, q_ld,
                  (const uint16_t*)bk->data, (long long)bk->stride[0], (const int32_t*)bt->data,

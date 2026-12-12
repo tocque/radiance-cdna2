@@ -399,3 +399,24 @@ with:
 
 **Count the reach, not the prompt.** The bound is on the context each query sees, so a prompt a
 few tokens under it crosses the bound during decode and is expected to start differing there.
+
+## CDNA2 BF16
+
+The four-head, 128-wide indexer can score 16 pages per Wave64. Four adjacent lanes
+own the four heads of one page. Each lane keeps the original order of the 128
+FMAs, and the head sum stays in increasing head order. When there are at least
+four rows per sequence on average, a wave shares the key across four queries
+only after checking that the queries use the same block table. A tile crossing
+a sequence boundary looks up each query separately.
+
+The staged kernel retains its advantage on long contiguous runs. It handles
+batches over 64 rows with at least 32 rows per sequence on average, grids over
+65535 rows, and other supported head geometries. Both paths feed the existing
+stable selection and partial-page logic.
+
+The optional `qsa_work_bkey_tail` kernel pools four keys, normalises and rotates
+the rounded mean, and updates the existing block-key pages. It can park up to
+`ring - ratio + 1` new keys per sequence without overwriting any old key still
+needed by a workgroup. Longer chunks finish with the separate tail store.
+Checkpoint cuts retain the separate operations. Set `RADIANCE_CDNA2_QSA_WPT=0`
+before loading the plugin to disable this fusion.

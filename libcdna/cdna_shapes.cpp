@@ -11,6 +11,7 @@
 #include "rad_sample.h"
 #ifdef RAD_CDNA2
 #include "rad_cdna2_moe_limits.h"
+#include "cdna2_qsa.h"
 #endif
 
 static inline const char* cdna_pgets(const RadParam* p, int n_p, const char* k)
@@ -38,6 +39,34 @@ inline int64_t cdna_scale_groups(int64_t n, int64_t group)
 extern "C" {
 
 #ifdef RAD_CDNA2
+int cdna2_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "n", 0);
+    const int64_t ring = pi(p, n_p, "ring", 0), seqs = pi(p, n_p, "seqs", 1);
+    const int64_t work = pi(p, n_p, "work", 0);
+    if (m <= 0 || (n != 128 && n != 256) || pi(p, n_p, "ratio", 0) != 4 ||
+        ring < 4 || seqs <= 0 || work < seqs) return RAD_E_UNSUPPORTED;
+    // Synthetic sequences have independent writable pages and tail slots.
+    const int64_t blocks = (m + seqs - 1) / seqs;
+    const char* mode = cdna_pgets(p, n_p, "mode");
+    const bool mc = mode && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope"));
+    const RadOpdDesc list[] = {
+        opd(RAD_BF16, m, n),
+        opd_idx(m, 0, blocks * 4),
+        opd_idx(seqs + 1, 0, m + 1, -1, RAD_OPD_F_IDX_CU),
+        opd(RAD_BF16, seqs, 1, ring, n),
+        opd_idx(seqs, 1, seqs, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(seqs, blocks, blocks * seqs, -1, RAD_OPD_F_IDX_UNIQUE),
+        opd(RAD_F32, n),
+        mc ? opd_idx(3, m, blocks * 4) : opd_none(),
+        opd(RAD_I32, work),
+        mc ? opd(RAD_I32, work, 3) : opd(RAD_I32, work),
+        opd(RAD_I32, seqs),
+        opd(RAD_BF16, blocks * seqs, n),
+    };
+    RAD_SHAPE_PICK(list);
+}
+
 int cdna2_shape_logits_packed(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int rc = cdna_shape_gemm_nt(p, n_p, operand, out);
