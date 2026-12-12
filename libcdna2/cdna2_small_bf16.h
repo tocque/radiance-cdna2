@@ -16,6 +16,14 @@ inline bool cdna2_wide_rowsplit(int64_t m, int64_t n, int64_t k)
     return m > 0 && m <= limit && (n < 512 || (k == 2048 && (n == 512 || n == 640)));
 }
 
+// The local Qwen4 GDN a/b projection uses 32 output columns. Keep its
+// scheduling independent of the wider attention K/V projections.
+inline bool cdna2_gdn_ab(int64_t m, int64_t n, int64_t k)
+{
+    static const int limit = cdna2_row_limit("RADIANCE_CDNA2_GDN_AB_MAX_ROWS", 6656, 16 * 65535);
+    return n == 32 && k == 2048 && m <= limit;
+}
+
 template <bool YF32>
 using Cdna2Output = std::conditional_t<YF32, float, uint16_t>;
 

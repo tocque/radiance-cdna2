@@ -300,7 +300,8 @@ void input_gates(const KernelPlugin& plugin, int rank)
     const Device<uint16_t> w(bf16(1024 * k));
     hipStream_t stream{};
     hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "projection stream");
-    for (int m : {1, 4, 5, 8, 9, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 129, 512}) {
+    for (int m : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+                  512, 4095, 4096, 4097, 6655, 6656, 6657, 8192}) {
         const int width = m <= 16 ? 112 : 1024;
         const auto project = plugin.row_or_throw(m <= 16 ? "gemm_nt_bf16_m16" : "gemm_nt_bf16_tiled")->launch;
         const Device<uint16_t> a(bf16(m * lda));
