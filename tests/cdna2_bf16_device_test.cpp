@@ -799,6 +799,9 @@ int main(int argc, char** argv)
     packed_dense(plugin, stream, 640, 2048, 4, 2, true, true);
     packed_dense(plugin, stream, 2048, 1024, 4, 2, true, false);
     packed_dense(plugin, stream, 2048, 128, 4, 1, false, false);
+    // Shared gate/up and down. Check every column against canonical FP64 dots
+    // independently of the stripe loads shared by both SwiGLU paths.
+    packed_dense(plugin, stream, 512, 2048, 8, 2, false, false);
     packed_dense(plugin, stream, 2048, 256, 2, 1, false, true);
     packed_dense<float>(plugin, stream, 640, 2048, 4, 2, true, true);
     // Qwen4 TP2 local QKVZ, Q/gate and attention output. Step 17 visits all 16 tile lanes.

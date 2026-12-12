@@ -97,6 +97,21 @@ three views add 960 MiB per GCD on Qwen4-35B-A3B at TP2, on top of roughly
 0.38 GiB for the other packed projections. The same BF16 container works for
 all paths. Each projection can fall back to its canonical weight.
 
+At TP2, the BF16 shared gate/up projection uses a 512-by-2048 weight per
+rank. On its packed rows, `gemm_nt_bf16_packed_silu` reuses that weight and
+rounds gate and up to BF16 before applying SwiGLU. It uses eight waves and
+two accumulation chains. The fused row does not inherit cached tuning
+choices for `gemm_nt_bf16_packed`. A non-default split or chain count on
+the separate projection can change the reduction order and BF16 results.
+
+To compare with separate gate/up and SwiGLU launches, set
+`RADIANCE_TUNE=gemm_nt_bf16_packed:tune_split=0` before starting the
+server. This explicitly pins the original operator and inherits its
+declared split. The optimized packed loads remain active. Use the same
+tuning cache for both runs, with default axes for a bitwise comparison.
+Any explicit pin for this projection or a `moe_sgu` buffer probe keeps
+the two launches. Unset the pin and probe to restore automatic fusion.
+
 `RADIANCE_CDNA2_PACKED_MFMA` controls the projection group. The following
 settings override it per projection.
 
