@@ -216,7 +216,8 @@ void run(const KernelPlugin& plugin, int rank, int decode, int window, Mode mode
     hipcheck(hipStreamEndCapture(stream, &graph), "finish capture");
     hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate mixed GDN");
     hipcheck(hipGraphDestroy(graph), "destroy graph");
-    for (int step = 0; step < 2; ++step) {
+    const int steps = mode == Mode::Direct ? 4 : 2;
+    for (int step = 0; step < steps; ++step) {
         if (step && prompts) upload(context, {63, 71, 193});
         if (step && window > 1) {
             // Read the accepted prefix without using the device's num_accepted indexing.
@@ -245,7 +246,19 @@ void run(const KernelPlugin& plugin, int rank, int decode, int window, Mode mode
         // Anchor replay publishes the previous accepted state, then records this step's
         // candidates as factors. The oracle keeps all candidate states in separate slots.
         const auto committed = anchor ? ref.state.get() : std::vector<float>{};
-        hipcheck(hipGraphLaunch(exec, stream), "replay mixed GDN");
+        if (mode == Mode::Direct && step == 2) {
+            // The per-head counters belong to the captured stream. A second
+            // stream uses grouped heads and leaves the next replay intact.
+            const auto owner = stream;
+            hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "alternate stream");
+            issue(0, false);
+            issue(decode, false);
+            hipcheck(hipStreamSynchronize(stream), "alternate GDN");
+            hipcheck(hipStreamDestroy(stream), "destroy alternate stream");
+            stream = owner;
+        } else {
+            hipcheck(hipGraphLaunch(exec, stream), "replay mixed GDN");
+        }
         for (int i = 0; i < sequences; ++i) issue(i, true);
         hipcheck(hipStreamSynchronize(stream), "finish GDN");
         compare(batch.history, ref.history, "convolution history");

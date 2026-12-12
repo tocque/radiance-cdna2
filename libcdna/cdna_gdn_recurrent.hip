@@ -759,6 +759,7 @@ struct GdnPerHeadInstance {
     unsigned* arrivals = nullptr;
     int device = -1;
     int world = 0;
+    int capacity = 1;
     std::atomic<RadStream> stream{nullptr};
 
     unsigned* for_stream(RadStream candidate)
@@ -795,7 +796,11 @@ extern "C" int cdna2_gdn_per_head_init(const RadParam* p, int n_p, int rank, int
     auto* instance = new (std::nothrow) GdnPerHeadInstance;
     if (!instance) return RAD_OK;
     instance->world = world;
-    const size_t bytes = heads / kGdnB1Group * sizeof(unsigned);
+    if (world == 2 && rad_param_geti(p, n_p, "q_len", 0) == 1) {
+        const int64_t rows = rad_param_geti(p, n_p, "max_batch_tokens", 1);
+        if (rows > 1) instance->capacity = int(rows > 65535 ? 65535 : rows);
+    }
+    const size_t bytes = instance->capacity * (heads / kGdnB1Group) * sizeof(unsigned);
     if (hipGetDevice(&instance->device) != hipSuccess ||
         hipMalloc(&instance->arrivals, bytes) != hipSuccess ||
         hipMemset(instance->arrivals, 0, bytes) != hipSuccess ||
@@ -871,20 +876,24 @@ int cdna_try_gdn_conv_recurrent_direct(const RadArgs* ca, const RadArgs* ra, Rad
     };
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
     const dim3 block(kTHR);
+    auto* instance = static_cast<GdnPerHeadInstance*>(ra->instance);
+    unsigned* arrivals = instance && instance->world == world && launch.sequences <= instance->capacity
+        ? instance->for_stream(stream) : nullptr;
     if (launch.sequences > 1) {
         if ((idx && idx->stride[0] <= 0) || p.sidx_ld <= 0) return RAD_E_UNSUPPORTED;
-        const dim3 grid(groups, launch.sequences);
+        const dim3 grid(arrivals ? heads : groups, launch.sequences);
         const long idx_pitch = idx ? idx->stride[0] : 0;
-        if (world == 4)
-            CDNA_KLAUNCH(gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 4>,
-                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences);
+        if (arrivals)
+            CDNA_KLAUNCH(CDNA_KNAME((gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 2, true>)),
+                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences, arrivals);
+        else if (world == 4)
+            CDNA_KLAUNCH(CDNA_KNAME((gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 4, false>)),
+                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences, nullptr);
         else
-            CDNA_KLAUNCH(gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 2>,
-                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences);
+            CDNA_KLAUNCH(CDNA_KNAME((gdn_conv_recurrent_direct_batch_kernel<kGdnB1ModelHeads / 2, false>)),
+                         grid, block, s, p, conv, x->stride[0], idx_pitch, launch.sequences, nullptr);
         return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
     }
-    auto* instance = static_cast<GdnPerHeadInstance*>(ra->instance);
-    unsigned* arrivals = instance && instance->world == world ? instance->for_stream(stream) : nullptr;
     if (arrivals) {
         if (prefetch) {
             const RadTensor* out_w = cdna_opt(prefetch, 18);
