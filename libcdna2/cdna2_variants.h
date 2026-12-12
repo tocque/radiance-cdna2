@@ -32,6 +32,7 @@ enum class Cdna2Variant : unsigned {
     constexpr unsigned defaults = static_cast<unsigned>(Cdna2Variant::HcAr) |
                                   static_cast<unsigned>(Cdna2Variant::GatherAr) |
                                   static_cast<unsigned>(Cdna2Variant::Moe) |
+                                  static_cast<unsigned>(Cdna2Variant::MoeSilu) |
                                   static_cast<unsigned>(Cdna2Variant::HcNormSplit) |
                                   static_cast<unsigned>(Cdna2Variant::HcDown) |
                                   static_cast<unsigned>(Cdna2Variant::HcUp) |

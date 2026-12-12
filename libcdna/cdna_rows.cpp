@@ -1096,7 +1096,7 @@ static const RadKernelInfo* registered_kernels(int& count)
         for (int i = 0; i < base_count; ++i) selected.kernels[i] = kKernels[i];
         selected.count = base_count;
         if (cdna2_variant_enabled(Cdna2Variant::Moe) &&
-            (cdna2_variant_enabled(Cdna2Variant::MoeSilu) || rad::cdna2::moe_silu_rows_override()))
+            rad::cdna2::moe_silu_rows(cdna2_variant_enabled(Cdna2Variant::MoeSilu)) > 0)
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 2];
         if (cdna2_variant_enabled(Cdna2Variant::GdnInputAb))
             selected.kernels[selected.count++] = kKernels[NELEM(kKernels) - 1];

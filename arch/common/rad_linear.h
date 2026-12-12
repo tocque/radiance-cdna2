@@ -1037,27 +1037,29 @@ struct RowParts {
 /* ================================================================== one block-scaled linear */
 enum class PackedBf16Rows { Off = 0, All = 1, Batch = 2 };
 
-inline int packed_bf16_max_rows()
+inline constexpr int kPackedBf16MaxRows = 128;
+
+// A user-supplied limit overrides the measured bound of each projection.
+inline int packed_bf16_max_rows(int default_rows = kPackedBf16MaxRows)
 {
     static const int rows = [] {
-        constexpr int default_rows = 16;
         constexpr int grid_rows = 16 * 65535;
         const char* value = std::getenv("RADIANCE_CDNA2_PACKED_MAX_ROWS");
-        if (!value) return default_rows;
+        if (!value) return 0;
         const char* end = value + std::strlen(value);
         int limit = 0;
         const auto parsed = std::from_chars(value, end, limit);
         return parsed.ec == std::errc{} && parsed.ptr == end && limit >= 1 && limit <= grid_rows
-            ? limit : default_rows;
+            ? limit : 0;
     }();
-    return rows;
+    return rows ? rows : default_rows;
 }
 
 struct PackedBf16Tuning {
     PackedBf16Rows rows = PackedBf16Rows::Off;
     int split = 4, chains = 2;
     bool nt = true, banked = true;
-    int batch_min_rows = 2;
+    int batch_min_rows = 2, batch_max_rows = kPackedBf16MaxRows;
 };
 
 struct LinearQ {
@@ -1737,7 +1739,8 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         /* This is a second loadable view of the canonical source. A zero-copy alias would
          * force these two kernels to agree on the arrangement of the same bytes. */
         packed_first = std::max<int64_t>(lo, packed.rows == PackedBf16Rows::Batch ? packed.batch_min_rows : 1);
-        packed_last = std::min<int64_t>(hi, packed_bf16_max_rows());
+        const int cap = packed.rows == PackedBf16Rows::All ? kPackedBf16MaxRows : packed.batch_max_rows;
+        packed_last = std::min<int64_t>(hi, packed_bf16_max_rows(cap));
         if (op && packed.rows != PackedBf16Rows::Off && packed_first <= packed_last &&
             plain && g.act_dtype == RAD_BF16 && N % 16 == 0 && K % 32 == 0 && a_full_k == 0 &&
             rad_op_declared(b, "cdna2_weight_prefetch") &&

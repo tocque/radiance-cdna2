@@ -967,15 +967,12 @@ static int cdna_moe_gemm_bf16(const RadArgs* a, RadStream s)
                      (hipStream_t)s, src, w->data, indices, ranges, dst, (int)y_width, (int)k,
                      (int)experts, (int)top_k, rows, a_ld, w->stride[0], w->stride[1], y_ld);
     } else {
-        static const int max_rows =
-            rad::cdna2::moe_gemv_rows_override("RADIANCE_CDNA2_MOE_GEMV_MAX_ROWS",
-                                              rad::cdna2::kMoeMaxGridY);
         const bool half_wave = cdna2_variant_enabled(Cdna2Variant::Moe);
+        static const int max_rows = rad::cdna2::moe_gemv_rows(half_wave);
         const int cols_per_block = half_wave ? 8 : 4;
         const unsigned gemv_blocks = (n + cols_per_block - 1) / cols_per_block;
-        const bool expanded_gemv = slots <= top_k * max_rows && slots <= rad::cdna2::kMoeMaxGridY &&
-                                   (uint64_t)gemv_blocks * slots <= UINT32_MAX / (4 * kWave);
-        if (slots <= top_k * rad::cdna2::kMoeDefaultGemvRows || expanded_gemv) {
+        if (slots <= top_k * max_rows && slots <= rad::cdna2::kMoeMaxGridY &&
+            (uint64_t)gemv_blocks * slots <= UINT32_MAX / (4 * kWave)) {
             const dim3 grid(gemv_blocks, (unsigned)slots);
             if (half_wave)
                 CDNA_KLAUNCH(moe_gemv_bf16_kernel<32>, grid, dim3(4 * kWave), (hipStream_t)s,

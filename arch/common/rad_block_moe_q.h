@@ -1432,7 +1432,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         const bool plain_silu = !gg && g.act_dtype == RAD_BF16 && gu == 2 && !c.situ &&
                                 c.swiglu_limit == 0.0 && c.swiglu_alpha == 0.0 &&
                                 !c.swiglu_step && !c.swiglu_quant && !src.experts_gate_up_bias;
-        if (plain_silu && g.n_embd == 2048 && c.n_ff_exp == 512 && c.top_k == 8 &&
+        const int silu_rows = cdna2::moe_silu_rows();
+        if (plain_silu && silu_rows > 0 && g.n_embd == 2048 && c.n_ff_exp == 512 && c.top_k == 8 &&
             (ne == 64 || ne == 128) && !c.calib && !c.calib_exp_hook.fn &&
             rad_op_declared(b, "moe_gemm_silu") && !probe_buf_wants(nm.f("moe_egu")) &&
             !probe_buf_wants(nm.f("moe_gate_up")) && !probe_buf_wants(nm.f("expert_gate_up"))) {
@@ -1448,8 +1449,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 }
             }
             if (!adapted) {
-                const int max_rows = std::max(cdna2::kMoeDefaultGemvRows, cdna2::moe_silu_rows_override());
-                gu_silu_rows = std::min<int64_t>(c.rows, max_rows);
+                gu_silu_rows = std::min<int64_t>(c.rows, silu_rows);
                 op_gu_silu = rw(b, rad_decl_op_optional(b, "moe_gemm_silu",
                                     RAD_PARAMS(RAD_RANGE("M", 1, gu_silu_rows),
                                                RAD_INT("N", gu * c.n_ff_exp), RAD_INT("K", g.n_embd),

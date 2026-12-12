@@ -18,9 +18,11 @@ build-cdna2/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 0 \
     -o "$PWD/qwen4-35b-a3b-bf16.rad"
 ```
 
-Use this configuration for a text smoke test with two visible `gfx90a` devices. For TP4, expose
-four and change `tp` to `4`. On MI250, select both GCDs from one module for TP2, or both GCDs
-from each of two directly connected modules for TP4. `libcdna2` uses a double-buffered collective
+On MI250, expose the two GCDs of one module for TP2 so that the ranks use the
+on-package xGMI links. Scale out with one independent TP2 replica per module.
+Load the architecture and kernel plugins from the same build. The kernel plugins
+must agree on the role of the GDN scratch capacity `max_batch_tokens`.
+Use this configuration for a text smoke test. `libcdna2` uses a double-buffered collective
 when KFD reports those xGMI links, HIP peer access is available, and each rank reserves at most
 2 MiB of staging per slot. Both the double-buffered and fallback reductions sum in rank order.
 With `ngram-placement: auto`, Radiance tries VRAM, pinned host RAM, and a host gather from the
@@ -45,11 +47,12 @@ models:
 Start the server with `build-cdna2/bin/radiance --config radiance.yaml`.
 
 `RADIANCE_CDNA2_VARIANTS` selects CDNA2 variants at process startup. The MI250 defaults enable
-`gather-ar`, `moe`, `hc-norm-split`, `hc-down`, `hc-up`, `router`, `hc-peer-wait`,
+`gather-ar`, `moe`, `moe-silu`, `hc-norm-split`, `hc-down`, `hc-up`, `router`, `hc-peer-wait`,
 `hc-scalar-local-flags`, `gdn-fused-b1`, `hc-down-inject`, `gdn-input-ab`,
 `gdn-per-head` and `lm-head-b1`, including the underlying `hc-ar` fusion.
 Use `baseline` to disable these variants, or a comma-separated list to select them explicitly.
-`two-shot`, `gemm`, `chain` and `moe-silu` are opt-in.
+`two-shot`, `gemm` and `chain` are opt-in. A list replaces the defaults.
+Leave the variable unset to enable the tuned defaults.
 
 | Variant | Eligible paths |
 |---|---|
@@ -71,25 +74,100 @@ Use `baseline` to disable these variants, or a comma-separated list to select th
 | `gdn-input-ab` | Qwen4 combines the plain BF16 QKVZ and a/b projections in one dispatch for up to four rows |
 | `gdn-per-head` | Uses one workgroup per value head on the eligible `gdn-fused-b1` path, with private counters bound to the model's execution stream |
 | `lm-head-b1` | Plain BF16 single-row vocabulary projection at width 2048. Preloads the activation, uses a fixed-width reduction and streams the weights independently of the `gemm` variant |
-| `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for Qwen4 TP2/TP4, up to four token rows. Keeps the two BF16 projection roundings and requires `moe` |
+| `moe-silu` | Routed BF16 gate/up and SwiGLU in one dispatch for up to 57 token rows. Keeps the two BF16 projection roundings and requires `moe` |
 
 ### Packed BF16 projections on CDNA2
 
-GDN output, QSA and the shared expert use packed MFMA for batches of 2–16
-rows. Narrow shared gate/up starts at 9 rows, where the row-split kernel moves
-to its 16-row template. The loader prepares the extra copy from each rank's
-slice of the existing BF16 container. Other shapes use the canonical weight.
-Set `RADIANCE_CDNA2_PACKED_MFMA=0` for the row-major baseline or `all` to
-exercise the packed projection at every supported row count.
-On Qwen4-35B-A3B, the projection copies add about 0.38 GiB per GCD at TP2
-and 0.20 GiB at TP4.
+The following defaults were measured with the Qwen4 BF16 model on one MI250
+at TP2. M counts the rows of a projection. During ordinary full-batch decode
+that usually equals the batch size. During prefill and speculative verification
+one sequence can contribute multiple rows.
 
-`RADIANCE_CDNA2_PACKED_LM_HEAD=1` also prepares the vocabulary projection
-for 2–16 output rows. It keeps a separate canonical head for single-row
+| Projection | Default packed rows |
+|---|---|
+| GDN QKVZ input | 2–32 when issued separately. The fused input and a/b operation takes priority through row 4. |
+| Attention Q/gate and output | 5–64 |
+| GDN output, QSA, shared down | 2–128 |
+| Shared gate/up | 9–128 for the narrow row-split path, 2–128 otherwise |
+
+The loader prepares each packed view from the local shard of the canonical
+weight. The GDN input keeps the four Q/K/V/Z parts. Attention Q/gate splits
+the output dimension and attention output splits the input dimension. These
+three views add 960 MiB per GCD on Qwen4-35B-A3B at TP2, on top of roughly
+0.38 GiB for the other packed projections. The same BF16 container works for
+all paths. Each projection can fall back to its canonical weight.
+
+`RADIANCE_CDNA2_PACKED_MFMA` controls the projection group. The following
+settings override it per projection.
+
+* `RADIANCE_CDNA2_PACKED_GDN_IN`
+* `RADIANCE_CDNA2_PACKED_ATTN_QG`
+* `RADIANCE_CDNA2_PACKED_ATTN_OUT`
+
+Use `0` for the canonical path, `1` for the measured batch range or `all`
+to include row 1 and use the common upper bound. Set
+`RADIANCE_CDNA2_PACKED_MAX_ROWS` to override the upper bound across these
+projections. To exercise the standalone GDN input at small M, also set
+`RADIANCE_CDNA2_GDN_INPUT_AB_MAX_ROWS=0`.
+
+`RADIANCE_CDNA2_PACKED_LM_HEAD=1` independently prepares a packed vocabulary
+projection for 2–128 output rows. It keeps the canonical head for single-row
 decode, draft consumers and selective logits. This adds about 0.47 GiB per
-GCD at TP2 or 0.24 GiB at TP4. `RADIANCE_CDNA2_B1_ROWSPLIT=1`
-selects the row-split projection for the B1 shared gate/up and QSA widths
-512 and 640 at K=2048.
+GCD at TP2. It remains opt-in. `RADIANCE_CDNA2_B1_ROWSPLIT=1` selects the
+row-split projection for the B1 shared gate/up and QSA widths 512 and 640
+at K=2048.
+
+### Routed BF16 projections on CDNA2
+
+The default `moe` variant uses GEMV through 16 rows. On the eligible top-8
+path, `moe-silu` takes the gate/up projection and activation through 57 rows.
+Between 17 and 57 rows the down projection uses MFMA. Above 57 both projections
+use MFMA. On MI250 TP2, widening the down GEMV to 32 lost throughput at M24
+and M32. Fusing gate/up improved throughput at M57. A separate sweep raising
+the cap from 57 to 64 measured +0.46% at B58, +0.26% at B59 and losses of
+0.32–1.25% at B60–64. The two B57 runs with the same path differed by
+0.24%. The default stays at 57 pending repeatable gains at B58–59.
+
+Set `RADIANCE_CDNA2_MOE_GEMV_MAX_ROWS` to an integer of at least 4 and
+`RADIANCE_CDNA2_MOE_SILU_MAX_ROWS` to 0 (disable) or at least 4. An explicit
+positive SwiGLU limit also requests fusion with the `moe` variant alone.
+Both kernels validate the hardware grid limits before launch.
+
+Changing reductions can affect BF16 rounding, routing and greedy output. For
+a comparison with the previous CDNA2 defaults, leave `RADIANCE_CDNA2_VARIANTS`
+and `RADIANCE_CDNA2_PACKED_MFMA` unset and start the same binary with
+
+```sh
+export RADIANCE_CDNA2_MOE_GEMV_MAX_ROWS=4
+export RADIANCE_CDNA2_MOE_SILU_MAX_ROWS=0
+export RADIANCE_CDNA2_PACKED_MAX_ROWS=16
+export RADIANCE_CDNA2_PACKED_GDN_IN=0
+export RADIANCE_CDNA2_PACKED_ATTN_QG=0
+export RADIANCE_CDNA2_PACKED_ATTN_OUT=0
+export RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES=0
+```
+
+### MI250 TP2 default comparison
+
+The following single runs used 16 independent WikiText-2 prompts, exact TP2,
+BF16 KV, a 512-token batch budget, greedy decoding, no speculation and no prefix
+cache. Throughput counts all streams in their common decode window after
+trimming six tokens at either end of each stream. The older build was
+`29a0dac9`. Its tuned run raised the packed, routed GEMV and fused SwiGLU
+limits to 64, 16 and 32 respectively.
+
+| Prompt → generated tokens | Old default tok/s | Old tuned tok/s | New default tok/s | Median time to first token, old → new default |
+|---|---:|---:|---:|---:|
+| 128 → 160 | 453.42 | 572.45 | 619.66 | 525 → 572 ms |
+| 1024 → 352 | 438.93 | 547.29 | 593.97 | 4125 → 4124 ms |
+
+For a separate fixed-history test, 16 ordered prompts with distinct beginnings
+were followed by the same 32 forced WikiText tokens. The top prediction changed
+at 11 of 512 positions between the new default and the seven overrides above.
+Repeating either configuration reproduced its own scores. This is a numerical
+comparison. It does not establish model quality. With the overrides, greedy
+generation on 125 synthetic sequences across batches 1, 4, 8, 16, 32 and 64
+reproduced all 9,000 tokens from the old build.
 
 ### BF16 HC down on CDNA2
 
@@ -180,30 +258,32 @@ alternate paths for benchmarking BF16 serving on a same-MI250 TP2 pair.
 | `SKINNY_MAX_ROWS`, `ROWSPLIT_MAX_ROWS`, `LM_HEAD_MAX_ROWS` | Extend canonical BF16 skinny MFMA, narrow row-split GEMM, and the one-row vocabulary kernel tiled along M. |
 | `GDN_INPUT_AB_MAX_ROWS`, `GDN_DIRECT_MAX_ROWS` | Extend fused input plus a/b projection and direct recurrence. The recurrence uses independent single-token sequences. |
 | `ATTN_KV_FIRST_MAX_ROWS`, `QSA_DEFER_MAX_ROWS`, `QK_FUSE_MAX_ROWS` | Set the KV-first, deferred QSA key, and fused QK/RoPE row bounds. |
-| `MOE_SILU_MAX_ROWS`, `MOE_GEMV_MAX_ROWS` | Extend fused gate/up plus SwiGLU and ordinary routed GEMV independently. |
+| `MOE_SILU_MAX_ROWS`, `MOE_GEMV_MAX_ROWS` | Select the upper bounds of fused gate/up plus SwiGLU and ordinary routed GEMV independently. |
 | `HC_WRITE_MAX_ROWS`, `HC_LOCAL_FLAGS_MAX_ROWS` | Extend the fused residual write and on-package local-flag collective. |
 | `HC_DOWN_WAVE_MAX_ROWS`, `HC_UP_WAVE_MAX_ROWS` | Try row-wise Wave64 down and up projections for larger HC chunks. |
 | `HC_DOWN_SPLIT_SLICES=8\|16\|32`, `HC_NORM_SPLIT_BATCH=fused` | Compare a fixed split-K geometry and a fused RMSNorm with injection. |
 
-### Experimental CDNA2 weight prefetch
+### CDNA2 weight prefetch
 
-To prefetch the first 256 KiB of each GDN output projection on a second launch lane, set
-`RADIANCE_CDNA2_PREFETCH_GDN_BYTES=262144`, `RADIANCE_CDNA2_PREFETCH_BLOCKS=8` and
-`RADIANCE_CDNA2_PREFETCH_LANE1=1` before starting the server. The fused experiment uses
-`RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES=1048576` and
-`RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS=16`. It adds prefetch workgroups to the per-head
-recurrence dispatch for single-row BF16 decode with speculation disabled. The fused dispatch
-takes precedence when both experiments are enabled and the fused path is eligible.
-For standalone prefetch, `RADIANCE_CDNA2_PREFETCH_GDN_MAX_ROWS` and
-`RADIANCE_CDNA2_PREFETCH_ATTN_MAX_ROWS` set the decode row bounds.
-`RADIANCE_CDNA2_PREFETCH_GDN_MAX_SEQS` sets the GDN sequence-count bound.
+For single-row BF16 GDN decode without speculation, the per-head recurrence
+prefetches the first 1 MiB of the output projection with 16 extra workgroups.
+`RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES` and
+`RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS` control that work. Set the byte
+count to 0 to disable it. The server option `--weight-prefetch off` disables
+both standalone and fused prefetch.
 
-In MI250 BF16 B1 decode with 128- and 1024-token prompts, the standalone and fused configurations
-improved TP2 throughput by 0.89% and 0.68%, respectively. TP4 showed no repeatable whole-model
-gain. `RADIANCE_CDNA2_PREFETCH_ATTN_BYTES` and `RADIANCE_CDNA2_PREFETCH_ROUTER_BYTES` expose
-the standalone reader at the attention output and router. These sites are experimental as well.
-Leave the byte settings unset for the standard CDNA2 path. `--weight-prefetch off` disables both
-experiments.
+For a standalone 256 KiB read on a second launch lane, set
+`RADIANCE_CDNA2_PREFETCH_GDN_BYTES=262144`, `RADIANCE_CDNA2_PREFETCH_BLOCKS=8`
+and `RADIANCE_CDNA2_PREFETCH_LANE1=1`. Explicit standalone GDN settings turn
+off default fusion. An explicit positive fused byte count takes precedence
+on eligible steps. The standalone GDN bounds are
+`RADIANCE_CDNA2_PREFETCH_GDN_MAX_ROWS` and
+`RADIANCE_CDNA2_PREFETCH_GDN_MAX_SEQS`. Attention output and router prefetch
+remain opt-in via `RADIANCE_CDNA2_PREFETCH_ATTN_BYTES` and
+`RADIANCE_CDNA2_PREFETCH_ROUTER_BYTES`. Use
+`RADIANCE_CDNA2_PREFETCH_ATTN_MAX_ROWS` to set the attention row bound.
+
+### Optional expert layout
 
 At TP4, add the following model option to try splitting BF16 routed experts across pairs of GCDs.
 Place ranks 0 and 1 on one MI250 module and ranks 2 and 3 on the other.

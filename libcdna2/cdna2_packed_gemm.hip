@@ -240,12 +240,13 @@ bool valid_dims(int64_t n, int64_t k)
     return n > 0 && n <= INT_MAX && n % kTileN == 0 && k > 0 && k <= INT_MAX && k % kPairK == 0;
 }
 
-enum class Geometry { unsupported, split2_chains1, split4_chains1, split4_chains2,
-                      split4_chains4, split8_chains2 };
+enum class Geometry { unsupported, split2_chains1, split2_chains2, split4_chains1,
+                      split4_chains2, split4_chains4, split8_chains2 };
 
 Geometry geometry(int64_t split, int64_t chains)
 {
     if (split == 2 && chains == 1) return Geometry::split2_chains1;
+    if (split == 2 && chains == 2) return Geometry::split2_chains2;
     if (split == 4 && chains == 1) return Geometry::split4_chains1;
     if (split == 4 && chains == 2) return Geometry::split4_chains2;
     if (split == 4 && chains == 4) return Geometry::split4_chains4;
@@ -404,6 +405,7 @@ int launch_packed_gemm(const RadArgs* a, RadStream stream)
     using One = std::integral_constant<int, 1>;
     switch (geometry_for(a->p, a->n_p, a->p, a->n_p)) {
         case Geometry::split2_chains1: run(Two{}, One{}); break;
+        case Geometry::split2_chains2: run(Two{}, Two{}); break;
         case Geometry::split4_chains1: run(Four{}, One{}); break;
         case Geometry::split4_chains2: run(Four{}, Two{}); break;
         case Geometry::split4_chains4: run(Four{}, Four{}); break;

@@ -135,7 +135,7 @@ void dense(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k,
 
 template <typename T = uint16_t>
 void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, int split,
-                  int chains, bool nt, bool banked)
+                  int chains, bool nt, bool banked, int column_step = 1)
 {
     constexpr bool logits = std::is_same_v<T, float>;
     constexpr T sentinel = logits ? static_cast<T>(kF32Sentinel) : static_cast<T>(kBf16Sentinel);
@@ -162,7 +162,7 @@ void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, 
 
     const int lda = k + 8, ldy = n + 5;
     const Device<uint16_t> dw(packed);
-    for (int m : { 1, 2, 3, 4, 5, 8, 16, 17, 32, 65 }) {
+    for (int m : { 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 96, 97, 128, 129 }) {
         const auto a = input((size_t)m * lda, 8411, 0x1p17f);
         const Device<uint16_t> da(a);
         const Device<T> dy(std::vector<T>((size_t)m * ldy + 16, sentinel));
@@ -175,9 +175,12 @@ void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, 
         const auto got = dy.get();
         for (int i = 0; i < m; ++i) {
             for (int j = 0; j < n; ++j) {
+                const auto value = got[(size_t)i * ldy + j];
+                CHECK(value != sentinel);
+                // Sample FP64 dots on large projections, including both ends of every row.
+                if (j != 0 && j != n - 1 && (j + i) % column_step != 0) continue;
                 double norm = 0.0;
                 const double want = dot(a.data() + (size_t)i * lda, weight.data() + (size_t)j * k, k, &norm);
-                const auto value = got[(size_t)i * ldy + j];
                 if constexpr (logits) CHECK(std::fabs(value - want) <= 5e-6 * norm + 1e-6);
                 else close_bf16(value, want);
             }
@@ -561,7 +564,7 @@ int main(int argc, char** argv)
             routed_silu(plugin, stream, 2, 128, 4, true, false);
             routed_silu(plugin, stream, 3, 64, 2, false, false);
             routed_silu(plugin, stream, 4, 128, 8, false, false);
-            for (int m : { 5, 8, 16, 32, 64, 128, 257 })
+            for (int m : { 5, 8, 16, 17, 32, 33, 48, 49, 57, 58, 64, 128, 257 })
                 routed_silu(plugin, stream, m, 128, 4, m == 5 || m == 257, false);
         }
         hipcheck(hipStreamDestroy(stream), "destroy stream");
@@ -595,10 +598,17 @@ int main(int argc, char** argv)
     packed_dense(plugin, stream, 2048, 128, 4, 1, false, false);
     packed_dense(plugin, stream, 2048, 256, 2, 1, false, true);
     packed_dense<float>(plugin, stream, 640, 2048, 4, 2, true, true);
+    // Qwen4 TP2 local QKVZ, Q/gate and attention output. Step 17 visits all 16 tile lanes.
+    packed_dense(plugin, stream, 6144, 2048, 8, 2, false, true, 17);
+    packed_dense(plugin, stream, 4096, 2048, 2, 2, true, true, 17);
+    packed_dense(plugin, stream, 2048, 2048, 2, 2, true, true, 17);
 
     experts(plugin, stream, 1, 1024, 2048, 128, true, false, 3);
     experts(plugin, stream, 4, 2048, 512, 64, true, true, 8);
-    experts(plugin, stream, 5, 2048, 512, 128, true, true, 5);
+    for (int m : { 5, 16, 17 }) {
+        experts(plugin, stream, m, 1024, 2048, 128, true, false, 5);
+        experts(plugin, stream, m, 2048, 512, 128, true, true, 5);
+    }
     experts(plugin, stream, 64, 2048, 512, 128, true, true, 4);
     experts(plugin, stream, 1, 73, 24, 11, false, false, 0);
     experts(plugin, stream, 2, 73, 24, 11, false, true, 8);

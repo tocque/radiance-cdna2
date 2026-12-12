@@ -67,6 +67,7 @@ struct GdnQ {
         bool    fuse_input_ab = false;
         int64_t input_ab_max_rows = 4;
         int64_t direct_recurrent_max_rows = 1;
+        PackedBf16Rows packed_in = PackedBf16Rows::Off;
         PackedBf16Rows packed_out = PackedBf16Rows::Off;
         int64_t fused_prefetch_bytes = 0, fused_prefetch_blocks = 8;
         bool    uneven() const { return k_first >= 0; }
@@ -377,6 +378,10 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      *
      * The four row parts are required so rank r owns its slice of each of q, k, v and z; one
      * contiguous cut would give rank 0 all of q and k. */
+    /* The fused input + a|b op keeps its canonical weight. LinearQ selects the packed
+     * view when issuing the input on its own, with the same four row parts. At larger
+     * batches the repeated K splits lose their advantage over the canonical GEMM. */
+    in.packed = {cfg.packed_in, 8, 2, false, true, 2, 32};
     RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz", l), conv_dim + v_dim, g.n_embd,
                             RAD_SHARD_ROW, grp_layer(l), { s.in_qkv, s.in_z }, w.h, w.in.x, 0,
                             { cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() }, 0, 0));

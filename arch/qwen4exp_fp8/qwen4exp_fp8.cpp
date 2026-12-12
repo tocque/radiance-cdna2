@@ -82,7 +82,6 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
-#include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
@@ -635,17 +634,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom& g = m.g;
 
     PackedBf16Rows packed_projections = PackedBf16Rows::Off;
+    PackedBf16Rows packed_qg = PackedBf16Rows::Off, packed_o = PackedBf16Rows::Off;
     if (rad_op_declared(b, "cdna2_weight_prefetch") && rad_op_declared(b, "gemm_nt_bf16_packed")) {
-        const char* setting = std::getenv("RADIANCE_CDNA2_PACKED_MFMA");
-        if (!setting || std::strcmp(setting, "1") == 0)
-            packed_projections = PackedBf16Rows::Batch;
-        else if (std::strcmp(setting, "all") == 0)
-            packed_projections = PackedBf16Rows::All;
-        else if (std::strcmp(setting, "0") != 0) {
-            fprintf(stderr, "radiance: RADIANCE_CDNA2_PACKED_MFMA accepts 0, 1 or all\n");
-            return RAD_E_INVAL;
-        }
+        const auto packed_env = [](const char* name, PackedBf16Rows& rows) -> int {
+            const char* setting = std::getenv(name);
+            if (!setting) return RAD_OK;
+            if (std::strcmp(setting, "0") == 0) rows = PackedBf16Rows::Off;
+            else if (std::strcmp(setting, "1") == 0) rows = PackedBf16Rows::Batch;
+            else if (std::strcmp(setting, "all") == 0) rows = PackedBf16Rows::All;
+            else {
+                fprintf(stderr, "radiance: %s accepts 0, 1 or all\n", name);
+                return RAD_E_INVAL;
+            }
+            return RAD_OK;
+        };
+        packed_projections = PackedBf16Rows::Batch;
+        RAD_ARCH_TRY(packed_env("RADIANCE_CDNA2_PACKED_MFMA", packed_projections));
+        m.gcfg.packed_in = packed_qg = packed_o = packed_projections;
+        RAD_ARCH_TRY(packed_env("RADIANCE_CDNA2_PACKED_GDN_IN", m.gcfg.packed_in));
+        RAD_ARCH_TRY(packed_env("RADIANCE_CDNA2_PACKED_ATTN_QG", packed_qg));
+        RAD_ARCH_TRY(packed_env("RADIANCE_CDNA2_PACKED_ATTN_OUT", packed_o));
     }
+    const auto packed_attention = [&](AttnGatedQ& attn) {
+        // Small attention batches still favor the row-major GEMV.
+        attn.qg.packed = {packed_qg, 2, 2, true, true, 5, 64};
+        attn.o.packed  = {packed_o, 2, 2, true, true, 5, 64};
+    };
 
     /* Qwen4-Exp's norms are all `x_hat * (1 + w)` (`Qwen3NextRMSNorm.forward` is
      * `_norm(x.float()) * (1.0 + weight.float())`, weight initialised to zeros); the delta net's
@@ -720,16 +734,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             row_env("RADIANCE_CDNA2_GDN_DIRECT_MAX_ROWS", gc.direct_recurrent_max_rows);
         gc.packed_out = packed_projections;
         if (!ctx->weight_prefetch_off && rad_op_declared(b, "gdn_conv_recurrent_prefetch")) {
-            const auto positive_env = [](const char* name, int64_t fallback) {
-                const char* value = std::getenv(name);
-                if (!value || !*value) return fallback;
-                char* end = nullptr;
-                errno = 0;
-                const long long parsed = std::strtoll(value, &end, 10);
-                return !errno && end != value && !*end && parsed > 0 ? (int64_t)parsed : fallback;
-            };
-            gc.fused_prefetch_bytes = positive_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES", 0);
-            gc.fused_prefetch_blocks = positive_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS", 8);
+            // An explicit standalone request keeps its own launch strategy. A fused
+            // byte override takes precedence, including zero to turn fusion off.
+            const bool standalone = std::getenv("RADIANCE_CDNA2_PREFETCH_GDN_BYTES") != nullptr;
+            gc.fused_prefetch_bytes = prefetch_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BYTES",
+                                                   standalone ? 0 : 1024 * 1024);
+            const int64_t blocks = prefetch_env("RADIANCE_CDNA2_GDN_FUSED_PREFETCH_BLOCKS", 16);
+            gc.fused_prefetch_blocks = blocks > 0 ? blocks : 16;
         }
         const int64_t nk = meta_int2(meta, "qwen4exp.ssm.key_head_count",
                                      "linear_num_key_heads", 0);
@@ -1666,6 +1677,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * declare the same 4 or nothing resolves. Page size only affects the block-table walk:
              * pages of 4 and 16 cost the same at long context and give identical text. */
             lay.attn.kv_block = 4;
+            packed_attention(lay.attn);
             /* The selection must be set before the attention is declared: `attn_paged` declares
              * `sel` and `seqused` as reads, and a read declared after the op does not count
              * (rad_block_attn_gated_q.h). The indexer itself is declared after the attention
@@ -1949,6 +1961,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (Layer& lay : m.layers) {
             if (lay.full) {
                 lay.attn.op_pf_o = weight_read(lay.attn.o.w, "attn", attn_bytes, kAttnOutPrefetchBytes);
+                if (lay.attn.o.op_packed && attn_bytes > 0)
+                    lay.attn.op_pf_o_packed = weight_read(lay.attn.o.w_packed, "attn", attn_bytes, 0);
                 if (!attn_bytes)
                     lay.attn.op_pf_o_v = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes,
                                                       kPrefetchBlocksVerify);
@@ -2165,6 +2179,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
         m.mtp.attn.kv_block = 4;
+        packed_attention(m.mtp.attn);
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
         m.mtp.attn.kv_first_rows = kv_first_rows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;

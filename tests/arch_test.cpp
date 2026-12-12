@@ -19500,3 +19500,68 @@ TEST(qwen4exp_dflash2_replicated_layers_mark_kv_and_skip_sharding) {
                  (int)RAD_E_INVAL);
     }
 }
+
+TEST(qwen4exp_cdna2_packed_tp2_preserves_shards_and_dispatches_the_matching_view) {
+    const auto meta = qwen4_moe_35b_a3b_meta();
+    const char* packed_op = "gemm_nt_bf16_packed";
+    enum Support { Served, Absent, Unresolved };
+    for (int rank : { 0, 1 }) for (Support mode : { Served, Absent, Unresolved }) {
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        if (mode == Absent) b.undeclared.insert(packed_op);
+        if (mode == Unresolved) b.refuse.insert(packed_op);
+        auto build = qwen4exp_ctx(rank, 2, 256, 65, 0, 2048);
+        REQUIRE_OK(qwen4exp_fp8::declare(&b, &meta, &build));
+        const auto& layers = qwen4exp_fp8::g_model[rank].layers;
+        REQUIRE(layers.size() == 4 && !layers[0].full && layers[3].full);
+        const auto& gdn = layers[0].gdn;
+        const auto& attn = layers[3].attn;
+        REQUIRE(gdn.op_input_ab != 0);
+        REQUIRE(gdn.op_cr_prefetch != 0);
+        CHECK_EQ(pint(b.op_of(gdn.op_cr_prefetch), "bytes"), 1024 * 1024);
+        CHECK_EQ(pint(b.op_of(gdn.op_cr_prefetch), "blocks"), 16);
+        CHECK_EQ(gdn.out.uses_packed(128), mode == Served);
+        CHECK(!gdn.out.uses_packed(129));
+        CHECK_EQ(layers[0].mlp.gu_silu_rows, 57);
+        const auto projections = { &gdn.in, &attn.qg, &attn.o };
+        for (const auto* x : projections) {
+            CHECK_EQ(x->op_packed != 0, mode == Served);
+            if (mode == Absent) CHECK_EQ(x->w_packed, 0u);
+            if (mode != Served) continue;
+            REQUIRE(x->w && x->w_packed && x->w != x->w_packed);
+            const auto& d = b.weights[x->w_packed - 1].d;
+            CHECK(d.source && d.source == b.weights[x->w - 1].name);
+            CHECK_EQ(d.shard, x == &attn.o ? RAD_SHARD_COL : RAD_SHARD_ROW);
+            CHECK_EQ(d.shape[0], x == &gdn.in ? 6144 : x == &attn.qg ? 4096 : 2048);
+            CHECK_EQ(d.shape[1], 2048);
+            if (x == &gdn.in) {
+                REQUIRE_EQ(d.n_row_parts, 4);
+                for (int i = 0; i < 4; ++i) CHECK_EQ(d.row_parts[i], i < 2 ? 1024 : 2048);
+            }
+            const auto* op = b.op_of(x->op_packed);
+            REQUIRE(op && op->op == packed_op && op->w.size() == 1);
+            CHECK_EQ(op->w[0], x->w_packed);
+            CHECK_EQ(pint(op, "mfma_split"), x == &gdn.in ? 8 : 2);
+            CHECK_EQ(pint(op, "mfma_chains"), 2);
+            CHECK_EQ(pint(op, "mfma_banked"), 1);
+            CHECK_EQ(pint(op, "nt"), x == &gdn.in ? 0 : 1);
+        }
+        for (int rows : { 1, 2, 4, 5, 16, 32, 33, 64, 65 }) {
+            const auto k = kit(b, std::vector<int>(rows, 1), {});
+            const auto ctx = step_qwen4exp(b, &k->b, rank, 2, true);
+            CHECK_EQ(issue_index(ctx, gdn.op_input_ab) >= 0, rows <= 4);
+            CHECK_EQ(issue_index(ctx, gdn.op_cr_prefetch) >= 0, rows == 1);
+            for (const auto* x : projections) {
+                const bool fused = x == &gdn.in && rows <= 4;
+                const int hi = x == &gdn.in ? 32 : 64;
+                const bool packed = mode == Served && rows >= 5 && rows <= hi;
+                CHECK_EQ(issue_index(ctx, x->op) >= 0, !packed && !fused);
+                if (x->op_packed) CHECK_EQ(issue_index(ctx, x->op_packed) >= 0, packed);
+                const int i = issue_index(ctx, fused ? gdn.op_input_ab : packed ? x->op_packed : x->op);
+                REQUIRE(i >= 0 && ctx.issues[i].opd.size() >= 2);
+                CHECK_EQ(ctx.issues[i].n, rows);
+                CHECK_EQ(ctx.issues[i].opd[1].handle, packed ? x->w_packed : x->w);
+            }
+        }
+    }
+}
