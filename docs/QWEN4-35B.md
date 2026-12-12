@@ -57,7 +57,7 @@ Use `baseline` to disable these variants, or a comma-separated list to select th
 | `hc-ar` | Exact P2P reduction with the gated residual write for short TP2/TP4 steps |
 | `gather-ar` | Short-step MoE gather with the reduction and residual write. Also enables `hc-ar` |
 | `gemm` | 16-lane vectorized BF16 GEMV for wide projections with up to four token rows |
-| `moe` | Vectorized small expert GEMV, combined router and shared-gate projections, and single-kernel gather for small routed batches |
+| `moe` | Vectorized small expert GEMV, row-parallel router and shared-gate projections, and single-kernel gather for small routed batches |
 | `chain` | Native BF16 hyper-connection read and h256 paged decode dispatches on AQL |
 | `hc-norm` | Unchained Qwen4 BF16 HC read with up to four rows. Assigns one wave to each RMS norm and injection gate |
 | `hc-norm-split` | Unchained Qwen4 BF16 HC read with up to four rows. Runs the four stream norms and the optional injection gates in separate dispatches. Takes precedence over `hc-norm` |
@@ -112,6 +112,16 @@ is 32 slots. Use `128` for up to 16 rows at top-8 or `256` for up to 32.
 Above 256 slots the fused kernel uses its existing scratch inverse. The
 limits apply to both prefill and decode. Set the options before starting
 the server.
+
+### BF16 router and shared gate on CDNA2
+
+The default `moe` variant distributes token rows across workgroups. One Wave64
+computes a BF16 dot product in the original FP32 reduction order. The fused
+router issues the shared gate as one additional column for up to 64 rows at
+top-8, including batches above the 16-row single-workgroup top-k limit.
+Larger chunks use a separate row-parallel shared gate. This also applies to
+prefill. The row limits for routed expert GEMV and SwiGLU do not control
+these projections.
 
 ### CDNA2 batch-size experiments
 

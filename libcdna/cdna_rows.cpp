@@ -940,13 +940,13 @@ static const RadKernelInfo kKernels[] = {
 
     { "gemm_nt_bf16_smalln", "gemm_nt", "gemm",
       "y = x @ w^T at N <= 4 (the shared expert's gate), bf16 out",
-      "N <= 4, K a multiple of 8; one wave a column over 64 rows", "bf16 x, w and y",
+      "N <= 4, K a multiple of 8, one wave per dot product", "bf16 x, w and y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGemvSmallN), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_bf16_smalln, nullptr, nullptr, nullptr, nullptr },
 
     { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
       "the router GEMM (and the shared gate's), softmax top-k, and the stable sort by expert",
-      "n_expert <= 512, top_k <= 32, K a multiple of 8; four launches",
+      "n_expert <= 512, top_k <= 32, K a multiple of 8",
       "bf16 x, router, logits and weights, i32 ids and sort",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRouterGemm), NOTUNE,
       nullptr, nullptr, cdna_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr },

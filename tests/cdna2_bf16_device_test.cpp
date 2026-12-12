@@ -372,10 +372,10 @@ void routed_silu(const KernelPlugin& plugin, hipStream_t stream, int m, int ne,
     }
 }
 
+template <int n = 256, int k = 2048>
 void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact,
             int m, int local, bool shared, bool ties, int base = -1, int top_k = 8)
 {
-    constexpr int n = 256, k = 2048;
     constexpr int lda = k + 8, ldw = k + 8, ldl = n + 4, ldg = 3;
     if (base < 0) base = n - local;
     const auto x = input((size_t)m * lda, 1887);
@@ -410,6 +410,18 @@ void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact
     CHECK(lg.get() == logits && ew.get() == weights && gate.get() == gates);
     CHECK(ids.get() == routed && sorted.get() == order && off.get() == offsets && cnt.get() == counts);
 
+    if (shared) {
+        // Larger prefill chunks project the same gate separately.
+        const Device<uint16_t> solo(std::vector<uint16_t>(m * ldg, kBf16Sentinel));
+        run(plugin, "gemm_nt_bf16_smalln", {
+                tens(dx.p, RAD_BF16, { m, k }, { lda, 1 }),
+                tens(dgw.p, RAD_BF16, { 1, k }, { ldw, 1 }),
+                tens(solo.p, RAD_BF16, { m, 1 }, { ldg, 1 }) },
+            { RAD_INT("M", m), RAD_INT("N", 1), RAD_INT("K", k), RAD_STR("dtype", "bf16") },
+            stream, true);
+        CHECK(solo.get() == gates);
+    }
+
     std::vector<int32_t> local_ids(routed.size());
     for (int i = 0; i < m; ++i) {
         std::array<int, n> wanted{};
@@ -418,9 +430,16 @@ void router(const KernelPlugin& plugin, hipStream_t stream, std::ofstream* exact
         std::stable_sort(wanted.begin(), wanted.end(), [&](int a, int b) {
             return rad_bf16_to_f32(row_logits[a]) > rad_bf16_to_f32(row_logits[b]);
         });
+        const double peak = rad_bf16_to_f32(row_logits[wanted[0]]);
+        const auto mass = [&](int j) { return std::exp(rad_bf16_to_f32(row_logits[wanted[j]]) - peak); };
+        double sum = 0;
+        for (int j = 0; j < top_k; ++j) sum += mass(j);
         for (int j = 0; j < top_k; ++j) {
             CHECK(routed[i * top_k + j] == wanted[j]);
-            CHECK(rad_bf16_to_f32(weights[i * top_k + j]) > 0.0f);
+            const double got = rad_bf16_to_f32(weights[i * top_k + j]);
+            const double want = mass(j) / sum;
+            // The router rounds the probability to BF16 both before and after normalization.
+            CHECK(got > 0.0 && std::fabs(got - want) <= 0.008 * want + 1e-8);
             local_ids[i * top_k + j] = wanted[j] - base;
         }
         for (int j = 0; j < n; ++j)
@@ -588,14 +607,18 @@ int main(int argc, char** argv)
     router(plugin, stream, exact, 1, 64, true, true);
     router(plugin, stream, exact, 1, 128, true, true, 0);
     router(plugin, stream, exact, 1, 64, false, true, 4);
-    router(plugin, stream, exact, 1, 128, true, false);
+    // Include both sides of the fused top-k and 64-row boundaries, plus multi-tile scatter.
+    for (int m : { 1, 2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 512 })
+        router(plugin, stream, exact, m, 128, true, false);
     router(plugin, stream, exact, 1, 129, true, false);
     router(plugin, stream, exact, 1, 64, true, false, 257);
     router(plugin, stream, exact, 1, 64, true, false, -1, 9);
-    router(plugin, stream, exact, 4, 128, true, false);
     router(plugin, stream, exact, 16, 64, true, false);
-    router(plugin, stream, exact, 17, 128, true, false);
+    router(plugin, stream, exact, 64, 128, true, true, 0);
+    router<255, 2040>(plugin, stream, exact, 33, 128, true, false, 0);
+    router<257>(plugin, stream, exact, 65, 128, true, false);
     router(plugin, stream, exact, 2, 64, false, false);
+    router(plugin, stream, exact, 65, 128, false, false);
     gather<uint16_t>(plugin, stream, exact, 1, 2048, 8, true, true);
     gather<float>(plugin, stream, exact, 4, 521, 8, true, false);
     gather<uint16_t>(plugin, stream, exact, 5, 73, 8, false, false);

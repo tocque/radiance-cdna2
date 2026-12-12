@@ -551,15 +551,14 @@ qsa_score_kernel(const uint16_t* __restrict__ q, long long q_ld, const uint16_t*
 /* ------------------------------------------------------------------ small-N bf16 GEMV
  *
  * y[m, n] = bf16(x[m, :] . w[n, :]) for the router (N = n_expert) and the shared expert's gate
- * (N = 1). A wave owns one n and up to 64 rows (blockIdx.y), lanes taking 8 columns at a time. */
+ * (N = 1). A wave owns one n, lanes taking 8 columns at a time. */
 constexpr int kGvRows = 64;
 
 __device__ __forceinline__ void gemv_bf16_column(const uint16_t* x, long long ldx,
-    const uint16_t* wr, uint16_t* y, long long ldy, int M, int K)
+    const uint16_t* wr, uint16_t* y, long long ldy, int m0, int m1, int step, int K)
 {
     const int lane = (int)threadIdx.x & 63;
-    const int m0 = (int)blockIdx.y * kGvRows, m1 = min(M, m0 + kGvRows);
-    for (int m = m0; m < m1; ++m) {
+    for (int m = m0; m < m1; m += step) {
         const uint16_t* xr = x + (long long)m * ldx;
         float acc = 0.0f;
         for (int k = lane * 8; k < K; k += 512) {
@@ -581,36 +580,53 @@ gemv_bf16_kernel(const uint16_t* __restrict__ x, long long ldx, const uint16_t* 
                  long long ldw, uint16_t* __restrict__ y, long long ldy, int M, int N, int K)
 {
     const int n = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 6);
-    if (n < N) gemv_bf16_column(x, ldx, w + (long long)n * ldw, y + n, ldy, M, K);
+    const int m0 = (int)blockIdx.y * kGvRows;
+    if (n < N) gemv_bf16_column(x, ldx, w + (long long)n * ldw, y + n, ldy,
+                               m0, min(M, m0 + kGvRows), 1, K);
 }
 
 #if defined(RAD_CDNA2)
-/* An extra block computes the shared gate using the same Wave64 dot as the old second launch. */
+/* Distribute rows over grid.y independently of the top-k/scatter tile. The optional
+ * shared gate occupies column N and uses the same wave reduction as the router. */
 __global__ void __launch_bounds__(256)
 cdna2_router_shared_kernel(const uint16_t* x, int64_t ldx, const uint16_t* w, int64_t ldw,
                             uint16_t* y, int64_t ldy, const uint16_t* gate_w, uint16_t* gate,
                             int64_t gate_ld, int M, int N, int K)
 {
-    const int wave = (int)threadIdx.x >> 6;
-    if (blockIdx.x + 1 == gridDim.x) {
-        if (wave == 0) gemv_bf16_column(x, ldx, gate_w, gate, gate_ld, M, K);
-        return;
-    }
-    const int n = (int)blockIdx.x * 4 + wave;
-    if (n < N) gemv_bf16_column(x, ldx, w + (int64_t)n * ldw, y + n, ldy, M, K);
+    const int n = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 6);
+    if (n < N)
+        gemv_bf16_column(x, ldx, w + (int64_t)n * ldw, y + n, ldy, blockIdx.y, M, gridDim.y, K);
+    else if (n == N && gate_w)
+        gemv_bf16_column(x, ldx, gate_w, gate, gate_ld, blockIdx.y, M, gridDim.y, K);
 }
 #endif
 
 int launch_gemv_bf16(const uint16_t* x, long long ldx, const uint16_t* w, long long ldw,
                      uint16_t* y, long long ldy, long long M, long long N, long long K,
-                     hipStream_t s)
+                     hipStream_t s, const uint16_t* gate_w = nullptr, uint16_t* gate = nullptr,
+                     long long gate_ld = 0)
 {
     if (M <= 0 || N <= 0 || K <= 0 || K % 8 || ldx % 8 || ldw % 8 ||
         !cdna_aligned(x, 16) || !cdna_aligned(w, 16))
         return RAD_E_SHAPE;
+#if defined(RAD_CDNA2)
+    if (cdna2_variant_enabled(Cdna2Variant::Moe)) {
+        const dim3 grid((unsigned)((N + (gate_w != nullptr) + 3) / 4),
+                        (unsigned)(M < 65535 ? M : 65535));
+        CDNA_KLAUNCH(cdna2_router_shared_kernel, grid, dim3(256), s, x, ldx, w, ldw, y, ldy,
+                     gate_w, gate, gate_ld, (int)M, (int)N, (int)K);
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
+#endif
     const dim3 g((unsigned)((N + 3) / 4), (unsigned)((M + kGvRows - 1) / kGvRows));
     CDNA_KLAUNCH(gemv_bf16_kernel, g, dim3(256), s, x, ldx, w, ldw, y, ldy, (int)M, (int)N, (int)K);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+    if (gate_w) {
+        CDNA_KLAUNCH(gemv_bf16_kernel, dim3(1, g.y), dim3(256), s, x, ldx, gate_w, 0LL, gate,
+                     gate_ld, (int)M, 1, (int)K);
+        if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
+    }
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ router_topk
@@ -1099,27 +1115,12 @@ extern "C" int cdna_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s)
         ldo = cdna_rows_pitch(gate, 1, &mg);
         if (ldg < K || gr < 1 || ldo < 1 || mg < M) return CDNA_NO(RAD_E_STRIDE);
     }
-#if defined(RAD_CDNA2)
-    if (gb && M <= kScatWaves && cdna2_variant_enabled(Cdna2Variant::Moe)) {
-        if (K % 8 || ldx % 8 || ldb % 8 || ldg % 8 || !cdna_aligned(x->data, 16) ||
-            !cdna_aligned(b->data, 16) || !cdna_aligned(gb->data, 16)) return CDNA_NO(RAD_E_SHAPE);
-        CDNA_KLAUNCH(cdna2_router_shared_kernel, dim3((unsigned)((ne + 3) / 4 + 1)), dim3(256), st,
-                     (const uint16_t*)x->data, ldx, (const uint16_t*)b->data, ldb,
-                     (uint16_t*)lg->data, ldl, (const uint16_t*)gb->data, (uint16_t*)gate->data,
-                     ldo, (int)M, (int)ne, (int)K);
-        if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
-    } else
-#endif
-    {
-        int rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)b->data, ldb,
-                                  (uint16_t*)lg->data, ldl, M, ne, K, st);
-        if (rc != RAD_OK) return CDNA_NO(rc);
-        if (gb) {
-            rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)gb->data, ldg,
-                                  (uint16_t*)gate->data, ldo, M, 1, K, st);
-            if (rc != RAD_OK) return CDNA_NO(rc);
-        }
-    }
+    if (gb && (ldg % 8 || !cdna_aligned(gb->data, 16))) return CDNA_NO(RAD_E_SHAPE);
+    const int rc = launch_gemv_bf16((const uint16_t*)x->data, ldx, (const uint16_t*)b->data, ldb,
+                                    (uint16_t*)lg->data, ldl, M, ne, K, st,
+                                    gb ? (const uint16_t*)gb->data : nullptr,
+                                    gate ? (uint16_t*)gate->data : nullptr, ldo);
+    if (rc != RAD_OK) return CDNA_NO(rc);
 #if defined(RAD_CDNA2)
     if (M == 1 && ne <= 256 && base <= ne && k <= kRouterDecodeTopK && nl <= kRouterDecodeLocal &&
         cdna2_variant_enabled(Cdna2Variant::Router)) {
