@@ -645,7 +645,7 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
         return CDNA_NO(RAD_E_ALIGN);
 
 #if defined(RAD_CDNA2)
-    static const int head_max = cdna2_bf16_row_limit("RADIANCE_CDNA2_LM_HEAD_MAX_ROWS", 1, 65535);
+    static const int head_max = cdna2_row_limit("RADIANCE_CDNA2_LM_HEAD_MAX_ROWS", 1, 65535);
     if (y_is_f32 && plain && M <= head_max && K == kLmHeadB1K && x_pitch % 8 == 0 && y_pitch % 4 == 0 &&
         cdna2_variant_enabled(Cdna2Variant::LmHeadB1)) {
         cdna2_launch_lm_head_b1(static_cast<const uint16_t*>(cdna_p(x)),

@@ -10,14 +10,9 @@
 
 namespace {
 
-inline int cdna2_bf16_row_limit(const char* name, int default_rows, int max_rows)
-{
-    return cdna2_row_limit(name, default_rows, max_rows);
-}
-
 inline bool cdna2_wide_rowsplit(int64_t m, int64_t n, int64_t k)
 {
-    static const int limit = cdna2_bf16_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
+    static const int limit = cdna2_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
     return m > 0 && m <= limit && (n < 512 || (k == 2048 && (n == 512 || n == 640)));
 }
 
