@@ -143,7 +143,8 @@ void run(const KernelPlugin& plugin, int rank, int decode, int window, Mode mode
     args.rank = rank; args.world_size = 2;
     if (fused->init)
         check(fused->init(params, args.n_p, rank, 2, &args.instance) == RAD_OK, "init recurrence");
-    if (prefetch) check(args.instance, "prefetch needs per-head counters");
+    if (prefetch || mode == Mode::Direct)
+        check(args.instance, "per-head GDN test needs allocated arrival counters");
     args.scratch_bytes = fused->scratch(&args);
     check(args.scratch_bytes > 0, "recurrence scratch size");
     const Device<uint8_t> work(std::vector<uint8_t>(args.scratch_bytes, 0xa5));
