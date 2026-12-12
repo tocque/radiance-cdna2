@@ -3,10 +3,18 @@
 #define CDNA2_HC_DOWN_SPLIT_H
 
 #include "cdna2_hc_down.h"
+#include "cdna2_hc_norm.h"
 #include "cdna2_mfma.h"
 #include "cdna_args.h"
 
 namespace {
+
+struct HcInjection {
+    const uint16_t* weights;
+    int64_t weight_ld;
+    uint16_t* out;
+    int64_t out_ld;
+};
 
 template <int Slices>
 __global__ void __launch_bounds__(kWave)
@@ -15,7 +23,8 @@ cdna2_hc_down_partial_kernel(const uint16_t* __restrict__ a, const uint16_t* __r
 {
     constexpr int tile = 16;
     constexpr int chunk = kHcDownInput / Slices;
-    static_assert(chunk % (4 * tile) == 0);
+    constexpr int fetch = 16;
+    static_assert(chunk % (fetch * tile) == 0);
     const int lane_in_group = threadIdx.x % tile, group = threadIdx.x / tile;
     const int row = blockIdx.y * tile, col = blockIdx.x * tile + lane_in_group;
     const int first_k = blockIdx.z * chunk + 4 * group;
@@ -23,22 +32,24 @@ cdna2_hc_down_partial_kernel(const uint16_t* __restrict__ a, const uint16_t* __r
     const uint16_t* input = a + int64_t(in_row) * kHcDownInput + first_k;
     const uint16_t* weight = w + int64_t(col) * weight_ld + first_k;
 
+    // Issue a full 256-element K panel before the dependent MFMA chains.
     v4float even{}, odd{};
 #pragma nounroll
-    for (int k = 0; k < chunk; k += 4 * tile) {
-        cdna2_bf16x4 x[4], y[4];
+    for (int k = 0; k < chunk; k += fetch * tile) {
+        cdna2_bf16x4 x[fetch], y[fetch];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < fetch; ++i) {
             __builtin_memcpy(&x[i], input + k + i * tile, sizeof(x[i]));
             __builtin_memcpy(&y[i], weight + k + i * tile, sizeof(y[i]));
         }
 #if defined(__HIP_DEVICE_COMPILE__)
         __builtin_amdgcn_sched_barrier(0);
 #endif
-        even = cdna2_mfma_bf16(x[0], y[0], even);
-        odd = cdna2_mfma_bf16(x[1], y[1], odd);
-        even = cdna2_mfma_bf16(x[2], y[2], even);
-        odd = cdna2_mfma_bf16(x[3], y[3], odd);
+#pragma unroll
+        for (int i = 0; i < fetch; i += 2) {
+            even = cdna2_mfma_bf16(x[i], y[i], even);
+            odd = cdna2_mfma_bf16(x[i + 1], y[i + 1], odd);
+        }
     }
     const v4float sum = even + odd;
 #pragma unroll
@@ -52,10 +63,18 @@ cdna2_hc_down_partial_kernel(const uint16_t* __restrict__ a, const uint16_t* __r
 template <int Slices>
 __global__ void __launch_bounds__(256)
 cdna2_hc_down_reduce_silu_kernel(const float* __restrict__ partial, uint16_t* __restrict__ out,
-                                 int elements, float inv_hc)
+                                 int rows, float inv_hc, const uint16_t* norm, HcInjection inj)
 {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= elements) return;
+    static_assert(kHcDownOutput == kHcNormThreads);
+    // The gate CTAs consume the same rounded norms as the partials. They do
+    // not depend on the SiLU result and can run alongside its reduction.
+    if (blockIdx.y != 0) {
+        cdna2_hc_inject_gate(norm, inj.weights, inj.weight_ld, inj.out, inj.out_ld,
+                             blockIdx.x, blockIdx.y - 1);
+        return;
+    }
+    const int elements = rows * kHcDownOutput;
+    const int i = blockIdx.x * kHcDownOutput + threadIdx.x;
     float sum = partial[i];
 #pragma unroll
     for (int slice = 1; slice < Slices; ++slice) sum += partial[slice * elements + i];
@@ -66,27 +85,31 @@ cdna2_hc_down_reduce_silu_kernel(const float* __restrict__ partial, uint16_t* __
 template <int Slices>
 int cdna2_hc_down_split_launch(const uint16_t* a, const uint16_t* w, float* partial,
                               uint16_t* out, int rows, int64_t weight_ld, float inv_hc,
-                              hipStream_t stream)
+                              hipStream_t stream, HcInjection inj)
 {
     static_assert(Slices * kHcDownOutput <= kHcDownInput);
     const dim3 grid(kHcDownOutput / 16, (rows + 15) / 16, Slices);
     CDNA_KLAUNCH(cdna2_hc_down_partial_kernel<Slices>, grid, dim3(kWave), stream,
                  a, w, partial, rows, weight_ld);
     if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
-    const int elements = rows * kHcDownOutput;
-    CDNA_KLAUNCH(cdna2_hc_down_reduce_silu_kernel<Slices>, dim3((elements + 255) / 256), dim3(256),
-                 stream, partial, out, elements, inv_hc);
+    const dim3 blocks(rows, inj.weights ? 1 + kHcNormStreams : 1);
+    CDNA_KLAUNCH(cdna2_hc_down_reduce_silu_kernel<Slices>, blocks, dim3(kHcDownOutput),
+                 stream, partial, out, rows, inv_hc, a, inj);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
 // Use fewer K slices as the row tiles supply more workgroups.
 inline int cdna2_hc_down_split(const uint16_t* a, const uint16_t* w, float* partial,
                               uint16_t* out, int rows, int64_t weight_ld, float inv_hc,
-                              hipStream_t stream)
+                              hipStream_t stream, HcInjection inj, int slices)
 {
-    if (rows <= 16) return cdna2_hc_down_split_launch<32>(a, w, partial, out, rows, weight_ld, inv_hc, stream);
-    if (rows <= 32) return cdna2_hc_down_split_launch<16>(a, w, partial, out, rows, weight_ld, inv_hc, stream);
-    return cdna2_hc_down_split_launch<8>(a, w, partial, out, rows, weight_ld, inv_hc, stream);
+    if (slices != 8 && slices != 16 && slices != 32)
+        slices = rows <= 16 ? 32 : rows <= 32 ? 16 : 8;
+    if (slices == 32)
+        return cdna2_hc_down_split_launch<32>(a, w, partial, out, rows, weight_ld, inv_hc, stream, inj);
+    if (slices == 16)
+        return cdna2_hc_down_split_launch<16>(a, w, partial, out, rows, weight_ld, inv_hc, stream, inj);
+    return cdna2_hc_down_split_launch<8>(a, w, partial, out, rows, weight_ld, inv_hc, stream, inj);
 }
 
 }  // namespace

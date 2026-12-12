@@ -34,6 +34,12 @@ constexpr int kBlocks = 64;
 // Each additional wave pays the cost of the system fence. Use the same smaller
 // set of ticket owners for every BF16 reduction sharing a buffered TP2 group.
 constexpr int kTp2ReduceBlocks = 8;
+constexpr int kTp2SmallVectors = 8;
+constexpr int kTp2Vectors = 12;
+constexpr int kTp2MaxWaves = 1024 / kWave;  // gfx90a workgroup limit
+constexpr int kTp2VecElems = 8;
+constexpr int kTp2SmallElems = kTp2ReduceBlocks * kWave * kTp2VecElems * kTp2SmallVectors;
+constexpr int kTp2WaveElems = kTp2ReduceBlocks * kWave * kTp2VecElems * kTp2Vectors;
 constexpr int kThreads = 256;
 constexpr int kLocalGatherSlots = 256;
 constexpr int kDecodeWriteRows = 16;
@@ -58,11 +64,11 @@ int hc_limit(const char* name, int fallback, int minimum)
     return parsed.ec == std::errc{} && parsed.ptr == end && limit >= minimum ? limit : fallback;
 }
 
-int hc_gather_max_slots()
+int hc_gather_max_slots(bool split)
 {
     static const int max_slots = hc_limit("RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS",
-                                         kDecodeGatherSlots, kDecodeGatherSlots);
-    return max_slots;
+                                         -1, kDecodeGatherSlots);
+    return max_slots >= 0 ? max_slots : (split ? 0 : kDecodeGatherSlots);
 }
 
 int hc_local_flags_max_rows()
@@ -353,6 +359,54 @@ __device__ __forceinline__ void tp2_reduce_vec(const Peers& peers, int rank, uns
         for (int j = 0; j < 8; ++j)
             result[j] = f32_to_bf16((0.0f + bf16_to_f32(a[j])) + bf16_to_f32(b[j]));
         *reinterpret_cast<Vec*>(y + i) = result;
+    }
+}
+
+// Keep the local vectors across the exchange and issue the peer reads before
+// writing any outputs. Each half-wave handles one 256-element stripe from the
+// same ticket owner, even when the other rank runs the scalar implementation.
+template <int MaxThreads>
+__global__ void __launch_bounds__(MaxThreads)
+tp2_reduce_registers(Peers peers, int rank, const uint16_t* x, uint16_t* y, int n, size_t slot_stride)
+{
+    constexpr int vectors = MaxThreads == kWave ? kTp2SmallVectors : kTp2Vectors;
+    using Vec = uint16_t __attribute__((ext_vector_type(kTp2VecElems)));
+    __shared__ unsigned shared_ticket;
+    const unsigned ticket = next_ticket(peers, rank, shared_ticket);
+    const size_t off = (ticket & 1u) * slot_stride;
+    auto* local = static_cast<uint16_t*>(peers.rank[rank].staging) + off;
+    const auto* peer = static_cast<const uint16_t*>(peers.rank[1 - rank].staging) + off;
+    constexpr int lanes = kThreads / kTp2VecElems;
+    const int stride = kTp2ReduceBlocks * blockDim.x * kTp2VecElems;
+    const int stripe = blockIdx.x + (threadIdx.x / lanes) * kTp2ReduceBlocks;
+    const int first = stripe * kThreads + (threadIdx.x % lanes) * kTp2VecElems;
+    Vec mine[vectors], remote[vectors];
+#pragma unroll
+    for (int t = 0; t < vectors; ++t) {
+        const int i = first + t * stride;
+        if (i < n) {
+            mine[t] = *reinterpret_cast<const Vec*>(x + i);
+            *reinterpret_cast<Vec*>(local + i) = mine[t];
+        }
+    }
+    exchange_ticket<2>(peers, rank, ticket);
+#pragma unroll
+    for (int t = 0; t < vectors; ++t) {
+        const int i = first + t * stride;
+        if (i < n) remote[t] = *reinterpret_cast<const Vec*>(peer + i);
+    }
+#pragma unroll
+    for (int t = 0; t < vectors; ++t) {
+        const int i = first + t * stride;
+        if (i < n) {
+            const Vec a = rank == 0 ? mine[t] : remote[t];
+            const Vec b = rank == 0 ? remote[t] : mine[t];
+            Vec result;
+#pragma unroll
+            for (int j = 0; j < kTp2VecElems; ++j)
+                result[j] = f32_to_bf16_nb((0.0f + bf16_to_f32(a[j])) + bf16_to_f32(b[j]));
+            *reinterpret_cast<Vec*>(y + i) = result;
+        }
     }
 }
 
@@ -687,6 +741,17 @@ struct Group {
         return double_buffered && world == 2 && element_bytes == sizeof(uint16_t);
     }
 
+    bool register_ar(int64_t n, const void* x, const void* y) const
+    {
+        static const int configured = hc_limit("RADIANCE_CDNA2_TP2_REGISTER_AR", -1, 0);
+        // Beyond half a one-wave tile, faster isolated HIP replays did
+        // not translate into consistent gains on the full AQL decode graph.
+        const bool use_registers = configured >= 0 ? configured != 0 : n <= kTp2SmallElems / 2;
+        return use_registers && buffered_tp2_bf16() && n <= kTp2MaxWaves * kTp2WaveElems &&
+               n % kTp2VecElems == 0 && (bytes / sizeof(uint16_t)) % kTp2VecElems == 0 &&
+               ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15) == 0;
+    }
+
     dim3 grid(int64_t n) const
     {
         const int blocks = buffered_tp2_bf16() ? kTp2ReduceBlocks : kBlocks;
@@ -798,6 +863,27 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor& x, const RadTens
         return CDNA_NO(RAD_E_ALIGN);
     const dim3 grid = group.grid(n);
     if constexpr (Reduce) {
+        if (group.register_ar(n, x.data, y.data)) {
+            // Size the register tile for one wave, then add waves to overlap
+            // more peer loads. Separate launch bounds keep the common small
+            // reductions from inheriting the 1024-thread register budget.
+            const auto* src = static_cast<const uint16_t*>(x.data);
+            auto* dst = static_cast<uint16_t*>(y.data);
+            const size_t stride = group.bytes / sizeof(T);
+            if (n <= kTp2SmallElems) {
+                CDNA_KLAUNCH(tp2_reduce_registers<kWave>, grid, dim3(kWave), (hipStream_t)stream,
+                             group.peers, a->rank, src, dst, (int)n, stride);
+            } else if (n <= 4 * kTp2WaveElems) {
+                const int threads = n <= 2 * kTp2WaveElems ? 2 * kWave : 4 * kWave;
+                CDNA_KLAUNCH(tp2_reduce_registers<4 * kWave>, grid, dim3(threads), (hipStream_t)stream,
+                             group.peers, a->rank, src, dst, (int)n, stride);
+            } else {
+                const int waves = (int)((n + kTp2WaveElems - 1) / kTp2WaveElems);
+                CDNA_KLAUNCH(tp2_reduce_registers<kTp2MaxWaves * kWave>, grid, dim3(waves * kWave),
+                             (hipStream_t)stream, group.peers, a->rank, src, dst, (int)n, stride);
+            }
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
         if (group.two_shot_available && n >= (int64_t)(kMinTwoShotBytes / sizeof(T)) &&
             (uint64_t)n <= group.two_shot_raw_stride()) {
             CDNA_KLAUNCH(two_shot, grid, dim3(kThreads), (hipStream_t)stream, group.two_shot_peers,
@@ -976,11 +1062,12 @@ extern "C" int cdna2_rad_ar_hc_write(const RadArgs* a, RadStream stream)
     const int rc = hc_tile(a, 0, h);
     if (rc != RAD_OK) return rc;
     if (!a->instance) return CDNA_NO(RAD_E_STATE);
-    // On buffered TP2 the standalone vector reduction amortizes a separate HC
-    // write across token rows. One row still benefits from a single dispatch.
+    // A register reduction amortizes a separate write even on one row.
     const Group& group = **static_cast<const std::shared_ptr<Group>*>(a->instance);
     static const int configured = hc_limit("RADIANCE_CDNA2_HC_WRITE_MAX_ROWS", -1, 0);
-    const int max_rows = configured >= 0 ? configured : (group.buffered_tp2_bf16() ? 1 : kDecodeWriteRows);
+    const int fallback = group.register_ar((int64_t)h.rows * h.cols, h.y, h.y) ? 0 :
+                         group.buffered_tp2_bf16() ? 1 : kDecodeWriteRows;
+    const int max_rows = configured >= 0 ? configured : fallback;
     if (h.rows > max_rows && cdna_contig(cdna_opt(a, 0)))
         return reduce_then_write(a, stream, 0);
     return launch_hc<false>(a, stream, h, {});
@@ -1024,8 +1111,13 @@ extern "C" int cdna2_rad_ar_gather_hc_write(const RadArgs* a, RadStream stream)
     if (top_k <= 0 || top_k > 64 || h.rows > INT_MAX / top_k)
         return CDNA_NO(RAD_E_SHAPE);
     const int slots = h.rows * (int)top_k;
-    // The slot cap applies to flat output. Pitched output needs the fused collective.
-    if ((slots > hc_gather_max_slots() || top_k > kDecodeGatherTopK) &&
+    if (!a->instance) return CDNA_NO(RAD_E_STATE);
+    const Group& group = **static_cast<const std::shared_ptr<Group>*>(a->instance);
+    // Small gathers need the scratch-free standalone variant to split safely.
+    // A single row keeps fusion, as do pitched outputs that cannot use flat AR.
+    const bool split = h.rows > 1 && cdna2_variant_enabled(Cdna2Variant::Moe) &&
+                       group.register_ar((int64_t)h.rows * h.cols, h.y, h.y);
+    if ((slots > hc_gather_max_slots(split) || top_k > kDecodeGatherTopK) &&
         cdna_contig(cdna_opt(a, 5))) {
         RadArgs gather = *a;
         gather.n_t = 6;
