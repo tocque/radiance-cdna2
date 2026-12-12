@@ -2493,8 +2493,7 @@ TEST(op_vocabulary) {
         "rmsnorm_had_quant_i8",
         "gated_had_quant_i8",
         "dequant", "dequant_w4",
-        "gemm_nt", "gemm_nt_bf16_packed", "logits_gemm_bf16_packed",
-        "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
+        "gemm_nt", "gemm_nt_multi", "gemm_nt_bias", "gemm_nt_q", "gemm_nt_q_bias",
         "grid_embed",
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
@@ -2516,6 +2515,7 @@ TEST(op_vocabulary) {
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
         "all_reduce", "all_gather",
+        "gemm_nt_bf16_packed", "logits_gemm_bf16_packed",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
         "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
@@ -13877,8 +13877,6 @@ std::vector<Geo> geometries() {
         G("dflash_tree", "M", 2, a.i("M", R).i("steps", 3).i("top_k", 4).i("rank", 8)
                                  .i("n_vocab", 30).i("nodes", 3).s("dtype", "bf16")),
         G("gemm_nt", "M", 3, a.i("M", R).i("N", 20).i("K", 40).s("dtype", "f32")),
-        G("gemm_nt_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
-        G("logits_gemm_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
         /* The fused projections' forms: one input and one slice, one input and three, and
          * two inputs with a slice each (the KDA forget_b/gate_b pair). */
         G("gemm_nt_multi", "M", 3, a.i("M", R).i("K", 40).i("N0", 16).s("dtype", "f32")),
@@ -14031,6 +14029,8 @@ std::vector<Geo> geometries() {
         G("embed_lookup", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20).s("dtype", "f32")),
         G("embed_lookup_q", "M", 3, a.i("M", R).i("n_embd", 8).i("n_vocab", 20)
                                     .s("dtype", "fp8_e4m3")),
+        G("gemm_nt_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
+        G("logits_gemm_bf16_packed", "M", 3, a.i("M", R).i("N", 32).i("K", 64).s("dtype", "bf16")),
         G("logits_gemm", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 8).s("dtype", "f32")),
         G("logits_gemm_ggml", "M", 3, a.i("M", R).i("n_vocab", 20).i("n_embd", 64).s("type", "q8_0").s("dtype", "f32")),
         G("embed_lookup_planes", "M", 3, a.i("M", R).i("n_embd", 64).i("n_vocab", 20).i("group", 32).s("dtype", "f32")),
