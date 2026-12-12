@@ -675,6 +675,10 @@ endif()
 # 6 to 17 s by build type and load, mostly libref's GEMMs and decode steps and the engine's own
 # startups, so labelled `e2e` and kept out of the fast tier; the host and full tiers run it.
 if(TARGET engine_e2e_test)
+  add_dependencies(engine_e2e_test lfm3_bf16 inkling2 qwen3asr_bf16)
+  if(TARGET spechub)
+    add_dependencies(engine_e2e_test spechub)
+  endif()
   set_tests_properties(engine_e2e_test PROPERTIES LABELS "e2e" TIMEOUT 300)
 endif()
 if(TARGET clef_decision_test)
