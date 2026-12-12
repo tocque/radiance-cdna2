@@ -18,6 +18,7 @@
 #include "gen_common.h"
 
 #include <hip/hip_runtime.h>
+#include <cstring>
 
 #define CP_HD    128            // dims per head, q k and v alike
 #define CP_BT     64            // token block = the scan's chunk, so the cumsum stays wave-local
@@ -70,6 +71,22 @@ static inline int seqs_of(const RadTensor* cu, int* out) {
   return RAD_OK;
 }
 
+// Keep a device-specific decision local to the thread submitting this work.
+// A process can visit different GPU architectures between launches.
+static bool cp_cdna2() {
+  int dev = -1;
+  if (hipGetDevice(&dev) != hipSuccess) return false;
+  static thread_local int last = -1;
+  static thread_local bool enabled = false;
+  if (last != dev) {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+    enabled = std::strncmp(prop.gcnArchName, "gfx90a", 6) == 0;
+    last = dev;
+  }
+  return enabled;
+}
+
 template <int HPB, int ABF16, typename WT>
 __global__ __launch_bounds__(HPB * 32)
 void gen_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
@@ -85,17 +102,18 @@ void gen_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
                               unsigned short* __restrict__ q, unsigned short* __restrict__ k,
                               unsigned short* __restrict__ v,
                               float* __restrict__ go, float* __restrict__ beta,
-                              const int* __restrict__ cu, int N, int H, int Hg, float sp_thr)
+                              const int* __restrict__ cu, int N, int H, int Hg, float sp_thr, int tile_log2)
 {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
+  const int tile = 1 << tile_log2;
   int n = -1, t0 = 0, bos = 0, rows = 0, slen = 0;
   {
     int acc = 0, want = blockIdx.x;
     for (int i = 0; i < N; ++i) {
       const int b = cu[i], e = cu[i + 1];
-      const int nc = (e - b + CP_BT - 1) / CP_BT;
-      if (want < acc + nc) { n = i; bos = b; slen = e - b; t0 = (want - acc) * CP_BT;
+      const int nc = (e - b + tile - 1) >> tile_log2;
+      if (want < acc + nc) { n = i; bos = b; slen = e - b; t0 = (want - acc) * tile;
                              rows = min(CP_BT, slen - t0); break; }
       acc += nc;
     }
@@ -103,7 +121,8 @@ void gen_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
   }
   const bool first = (t0 == 0);
 
-  if (blockIdx.y == 0) {
+  // One gate scan per 64 tokens, even when several blocks convolve the chunk.
+  if (blockIdx.y == 0 && t0 % CP_BT == 0) {
     for (int hv = warp; hv < H; hv += HPB) {
       const float alog = __expf(A_log[hv]), dtb = dt_bias[hv];
       const int i0 = 2 * lane, i1 = i0 + 1;
@@ -134,6 +153,9 @@ void gen_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
     }
   }
 
+  // The first tile alone owns the history. All others read their three
+  // preceding tokens from x, including at an internal tile boundary.
+  rows = min(rows, tile);
   const int unit = blockIdx.y * HPB + warp;
   const int d0 = unit * CP_HD + lane * CP_DPL;
   const unsigned short* xp = x + (size_t)(bos + t0) * xpitch + d0;
@@ -232,13 +254,14 @@ static int cp_prep_launch(
     const void* has_init, int hi_i32,
     const void* a, const void* b, long ab_stride, int ab_is_bf16, const void* A_log,
     const void* dt_bias, void* q, void* k, void* v, void* g, void* beta, const void* cu,
-    int N, int T, int H, int Hg, int K, int V, int width, float softplus_thr, void* stream)
+    int N, int T, int H, int Hg, int K, int V, int width, float softplus_thr, int tile_log2, void* stream)
 {
   if (K != CP_HD || V != CP_HD || width != CP_W) return -1;
   const int units = 2 * Hg + H;
   int hpb = 8;
   while (hpb > 1 && (Hg % hpb || H % hpb)) hpb >>= 1;
-  const int nchunk_ub = (T + CP_BT - 1) / CP_BT + N;
+  const int tile = 1 << tile_log2;
+  const int nchunk_ub = (T + tile - 1) / tile + N;
   dim3 grid(nchunk_ub, units / hpb), blk(hpb * 32);
 #define CP_LAUNCH(P, AB)                                                                      \
   hipLaunchKernelGGL((gen_gdn_conv_prep_kernel<P, AB, WT>), grid, blk, 0, (hipStream_t)stream, \
@@ -248,7 +271,7 @@ static int cp_prep_launch(
                      has_init, hi_i32, a, b, ab_stride,                                     \
                      (const float*)A_log, (const float*)dt_bias, (unsigned short*)q,          \
                      (unsigned short*)k, (unsigned short*)v, (float*)g, (float*)beta,         \
-                     (const int*)cu, N, H, Hg, softplus_thr)
+                     (const int*)cu, N, H, Hg, softplus_thr, tile_log2)
 #define CP_SWITCH(AB)                                                                         \
   switch (hpb) {                                                                              \
     case 8: CP_LAUNCH(8, AB); break;                                                          \
@@ -486,6 +509,9 @@ extern "C" int gen_rad_gdn_conv_prep(const RadArgs* a, RadStream s) {
     if (w->dtype != RAD_BF16 && w->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
     const auto prep = w->dtype == RAD_F32 ? cp_prep_launch<float> : cp_prep_launch<unsigned short>;
 
+    // Shorter independent convolutions fill the CUs on Qwen4 BF16 GDN.
+    const bool split = H == 16 && Hg == 8 && ab_is_bf16 && w->dtype == RAD_BF16 && cp_cdna2();
+    const int tile_log2 = split ? 3 : 6;
     return GEN_RAW(prep(
         x->data, (long)xpitch, w->data, b ? b->data : nullptr, cst->data,
         (long)cst->stride[0], (long)cst->stride[1], (long)cst->stride[2],
@@ -493,7 +519,7 @@ extern "C" int gen_rad_gdn_conv_prep(const RadArgs* a, RadStream s) {
         hin && (hin->dtype == RAD_I32 || hin->dtype == RAD_U32),
         ta->data, tb->data, (long)ab_stride, ab_is_bf16,
         alog->data, dtb->data, q->data, k->data, v->data, g->data, beta->data,
-        cu->data, N, (int)T, (int)H, (int)Hg, (int)K, (int)V, width, thr, s));
+        cu->data, N, (int)T, (int)H, (int)Hg, (int)K, (int)V, width, thr, tile_log2, s));
 }
 
 enum { CUP_X = 0, CUP_W, CUP_B, CUP_CSTATE, CUP_SIDX, CUP_NACC, CUP_CU, CUP_Q, CUP_K, CUP_V };

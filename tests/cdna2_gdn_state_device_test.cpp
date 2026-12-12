@@ -100,7 +100,15 @@ void run(const KernelPlugin& plugin, int rank, int decode, int window, Mode mode
         for (auto& x : data) x = sample();
         return data;
     };
-    const Device<uint16_t> x(bf16(rows * x_pitch)), ab(bf16(rows * ab_pitch)), weights(bf16(channels * 4));
+    const Device<uint16_t> x(bf16(rows * x_pitch)), ab(bf16(rows * ab_pitch));
+    const auto taps = bf16(channels * 4);
+    const Device<uint16_t> weights(taps);
+    // FP32 holds each BF16 tap exactly. Keep the isolated prefill on the
+    // original 64-token convolution even when the batch uses shorter tiles.
+    std::vector<float> widened(taps.size());
+    std::transform(taps.begin(), taps.end(), widened.begin(),
+                   [](uint16_t x) { return rad_bf16_to_f32(x); });
+    const Device<float> ref_weights(widened);
     const Device<uint16_t> out_w(std::vector<uint16_t>(prefetch ? value * value : 1, 0x3f80));
     const Device<float> alog(f32(heads)), bias(f32(heads)), gain(f32(dim));
     // Keep a guard slot beyond both descriptors, along with padding between heads and slots.
@@ -182,7 +190,9 @@ void run(const KernelPlugin& plugin, int rank, int decode, int window, Mode mode
             const auto beta = tens(buf.beta.p + base * heads, RAD_F32, {tokens, heads});
             const auto inv = tens(buf.inverse.p + base * heads * 64, RAD_BF16, {tokens, heads, 64});
             const auto ctx = tens(context.p + (seq - decode), RAD_I32, {n});
-            launch(prep, {input, w, {}, log, dt, history, lengths, a, b, ci_view, ctx, q, k, v, g, beta}, "prep");
+            const auto taps_view = isolated ? tens(ref_weights.p, RAD_F32, {channels, 4}) : w;
+            launch(prep, {input, taps_view, {}, log, dt, history, lengths, a, b, ci_view, ctx,
+                          q, k, v, g, beta}, "prep");
             launch(solve, {k, beta, g, lengths, inv}, "KKT");
             launch(scan, {q, k, v, inv, g, beta, state, lengths, out, state, si_view}, "scan");
             const auto tail = tens(buf.out.p + first * value, RAD_BF16, {count, heads, dim});
