@@ -852,7 +852,7 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
     RUN_SERIAL TRUE
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
-    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=moe,moe-silu")
+    ENVIRONMENT "${RAD_TEST_CARD_ENV};RADIANCE_CDNA2_VARIANTS=moe,moe-silu,router")
 
   add_executable(cdna2_gdn_state_device_test cdna2_gdn_state_device_test.cpp)
   set_target_properties(cdna2_gdn_state_device_test PROPERTIES

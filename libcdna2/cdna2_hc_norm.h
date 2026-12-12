@@ -130,12 +130,11 @@ cdna2_hc_norm_stream_kernel(const uint16_t* __restrict__ h, int64_t hrow,
 }
 
 /* Each gate independently reduces the BF16-rounded norms in the original lane order. */
-__global__ void __launch_bounds__(kHcNormThreads)
-cdna2_hc_inject_gate_kernel(const uint16_t* __restrict__ N, const uint16_t* __restrict__ injw,
-                            int64_t injw_ld, uint16_t* __restrict__ inj, int64_t inj_ld)
+__device__ __forceinline__ void cdna2_hc_inject_gate(
+    const uint16_t* __restrict__ N, const uint16_t* __restrict__ injw, int64_t injw_ld,
+    uint16_t* __restrict__ inj, int64_t inj_ld, int row, int gate)
 {
     __shared__ float part[kHcNormStreams];
-    const int row = blockIdx.x, gate = blockIdx.y;
     const auto* Nr = N + row * kHcNormHidden;
     const auto* iw = injw + gate * injw_ld;
     float acc = 0.0f;
@@ -147,6 +146,13 @@ cdna2_hc_inject_gate_kernel(const uint16_t* __restrict__ N, const uint16_t* __re
         const float gate_value = 1.0f / (1.0f + expf(-dot / (float)kHcNormStreams));
         inj[row * inj_ld + gate] = cdna2_hc_norm_to_bf16(2.0f * gate_value);
     }
+}
+
+__global__ void __launch_bounds__(kHcNormThreads)
+cdna2_hc_inject_gate_kernel(const uint16_t* __restrict__ N, const uint16_t* __restrict__ injw,
+                            int64_t injw_ld, uint16_t* __restrict__ inj, int64_t inj_ld)
+{
+    cdna2_hc_inject_gate(N, injw, injw_ld, inj, inj_ld, blockIdx.x, blockIdx.y);
 }
 
 inline void cdna2_hc_norm_split(const uint16_t* h, int64_t hrow, const void* w, bool f32,

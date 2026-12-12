@@ -67,7 +67,7 @@ Leave the variable unset to enable the tuned defaults.
 | `hc-down` | Unchained Qwen4 BF16 HC down projection with up to four rows. Batches scalar loads for a single row, reuses weights across three rows, and packs BF16 pairs for even row counts while preserving FP32 accumulation order |
 | `hc-down-inject` | Issues the HC down projection and injection gates together after BF16 normalization. Requires the `hc-norm-split` and `hc-down` paths |
 | `hc-up` | Unchained Qwen4 BF16 HC up projection and mix with up to four rows. Uses one Wave64 per channel to compute its four gates in parallel in the original FP32 order |
-| `router` | One-wave stable local scatter for a single router row with at most 256 experts, 128 local experts, and top-k up to 8 |
+| `router` | Stable scatter for 128 local experts. Uses one wave for one row with up to 256 experts and top-k up to 8, and per-expert token masks for top-8 batches in the combined router operation |
 | `hc-peer-wait` | Parallel peer ticket waits in the double-buffered TP4 HC collectives. Use with `hc-ar` or `gather-ar` |
 | `hc-scalar-local-flags` | Peer notification with local polling for single-row BF16 HC collectives with width 2048 and four residual streams on double-buffered MI250 TP2 and TP4 groups. Payloads are read from peer staging |
 | `gdn-fused-b1` | Direct BF16 GDN convolution and recurrence for single-token sequences with FP32 state. Enabled by default for Qwen4-35B TP2 batches and TP4 single rows. Preserves the BF16 rounding between the two operations |
@@ -97,6 +97,21 @@ three views add 960 MiB per GCD on Qwen4-35B-A3B at TP2, on top of roughly
 0.38 GiB for the other packed projections. The same BF16 container works for
 all paths. Each projection can fall back to its canonical weight.
 
+At TP2, the BF16 shared gate/up projection uses a 512-by-2048 weight per
+rank. On its packed rows, `gemm_nt_bf16_packed_silu` reuses that weight and
+rounds gate and up to BF16 before applying SwiGLU. It uses eight waves and
+two accumulation chains. The fused row does not inherit cached tuning
+choices for `gemm_nt_bf16_packed`. A non-default split or chain count on
+the separate projection can change the reduction order and BF16 results.
+
+To compare with separate gate/up and SwiGLU launches, set
+`RADIANCE_TUNE=gemm_nt_bf16_packed:tune_split=0` before starting the
+server. This explicitly pins the original operator and inherits its
+declared split. The optimized packed loads remain active. Use the same
+tuning cache for both runs, with default axes for a bitwise comparison.
+Any explicit pin for this projection or a `moe_sgu` buffer probe keeps
+the two launches. Unset the pin and probe to restore automatic fusion.
+
 `RADIANCE_CDNA2_PACKED_MFMA` controls the projection group. The following
 settings override it per projection.
 
@@ -119,14 +134,26 @@ at K=2048.
 
 ### Routed BF16 projections on CDNA2
 
-The default `moe` variant uses GEMV through 16 rows. On the eligible top-8
-path, `moe-silu` takes the gate/up projection and activation through 57 rows.
-Between 17 and 57 rows the down projection uses MFMA. Above 57 both projections
-use MFMA. On MI250 TP2, widening the down GEMV to 32 lost throughput at M24
-and M32. Fusing gate/up improved throughput at M57. A separate sweep raising
-the cap from 57 to 64 measured +0.46% at B58, +0.26% at B59 and losses of
-0.32–1.25% at B60–64. The two B57 runs with the same path differed by
-0.24%. The default stays at 57 pending repeatable gains at B58–59.
+The combined router operation keeps the top-8 tie order and BF16 normalization.
+On Qwen4 TP2 it computes the shared gate alongside the router through M64.
+At M2–16 one wave selects each token's routes in the scatter workgroup.
+Above M16 selection and scatter run separately. For 128 local experts the
+scatter can track up to 128 tokens in four 32-bit masks per expert. Counting
+earlier tokens gives the stable position of each selected slot. The standalone
+scatter still accepts repeated expert IDs within a token.
+
+The default `moe` variant uses GEMV through M16. For sorted down inputs at
+K=512, a half wave computes four adjacent columns when N is divisible by 32
+and the packed grid has at least 448 blocks. Smaller grids use one column
+per half wave. On the eligible top-8 path, `moe-silu` fuses gate/up with
+SwiGLU through M57, retaining both BF16 rounding points. Down switches to
+MFMA at M17 and gate/up at M58. Full 16-column MFMA tiles with K divisible
+by 64 load four fragments together in the original accumulation order.
+
+At M1–4 the default TP2 gather can feed the reduction and HC write directly.
+Standalone gather builds its inverse map in shared memory for up to 128 rows,
+768 slots and top-k up to 8 (M96 for top-8). Larger inputs use the separate
+inverse map. All paths reuse the existing weight layout and workspace.
 
 Set `RADIANCE_CDNA2_MOE_GEMV_MAX_ROWS` to an integer of at least 4 and
 `RADIANCE_CDNA2_MOE_SILU_MAX_ROWS` to 0 (disable) or at least 4. An explicit
@@ -169,48 +196,71 @@ comparison. It does not establish model quality. With the overrides, greedy
 generation on 125 synthetic sequences across batches 1, 4, 8, 16, 32 and 64
 reproduced all 9,000 tokens from the old build.
 
-### BF16 HC down on CDNA2
+### BF16 HyperConnection on CDNA2
 
-The 8192-to-256 HC down projection uses split-K MFMA for aligned BF16
-weights and chunks of at least five rows during prefill and decode. The
-FP32 partials reuse the up projection's scratch, and the reduction also
-applies SiLU before rounding to BF16. Set `RADIANCE_CDNA2_HC_DOWN_SPLIT_K=0`
-for the original path, `1` for the default, or `all` to also exercise
-split-K on one to four rows. One-row decode is faster on the fused path.
-The changed FP32 reduction order can change generated tokens.
+Prefill, decode and verification use the row count of each HC chunk (up to
+256 rows). The unchained one-to-four-row Qwen4 variants above also handle
+a short final chunk. For larger chunks with four 2048-wide streams, each
+stream has a separate RMSNorm. When the down projection uses split-K, the
+optional injection gates run in independent workgroups in the same dispatch
+as the FP32 reduction and SiLU. The final HC read skips the gates.
+Set `RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH=0` to use the generic norm.
 
-### Batch HC norm and MoE gather on CDNA2
+The aligned BF16 8192-to-256 projection uses 32 slices through 16 rows,
+16 through 32, and 8 beyond that. The partials reuse HC scratch. Operand
+prefetch preserves the two accumulation chains within each slice. Set
+`RADIANCE_CDNA2_HC_DOWN_SPLIT_K=0` to disable split-K, `1` for the default
+(starting at five rows), or `all` to include smaller chunks. Changing the
+slice count or the reduction order can change generated tokens.
 
-The per-stream RMSNorm and per-gate injection kernels are enabled for BF16 HC
-chunks of 5–256 rows with four 2048-wide streams.
-Set `RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH=0` to select the original kernel.
-`RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS` sets the fused MoE gather, all-reduce,
-and HC write limit for contiguous output and top-k up to eight. The default
-is 32 slots. Use `128` for up to 16 rows at top-8 or `256` for up to 32.
-Above 256 slots the fused kernel uses its existing scratch inverse. The
-limits apply to both prefill and decode. Set the options before starting
-the server.
+A four-stream BF16 up projection on the batch MFMA path computes four
+16-by-16 gate tiles together. Each wave rounds its sigmoid values to BF16
+and shares them in LDS. The same workgroup then mixes the four normalized
+streams in order. Unsplit HC projections prefetch groups of MFMA operands
+while keeping the original FP32 accumulation order.
 
 ### Exact BF16 AllReduce on MI250
 
-Double-buffered TP2 reductions use up to eight workgroups. Each workgroup
-owns the same 256-element stripes across steps, including the fused HC and
-gather paths. An aligned standalone reduction transfers eight BF16 values
-per lane when both the element count and the slot capacity are multiples
-of eight. Other layouts use scalar accesses with the same ownership. The
-two ranks can safely use different access widths during graph replay.
+Double-buffered TP2 reductions use up to eight workgroups. Each owns the
+same 256-element stripes across steps, including fused HC and gather.
+For contiguous standalone reductions, the register kernel retains local
+inputs across the exchange and batches peer reads before writing results.
+It requires 16-byte aligned input and output, an element count and slot
+capacity divisible by eight, and at most 786432 elements (eight workgroups
+of up to 1024 threads, twelve vectors of eight BF16 values per thread).
+All kernels retain the same stripe ownership and add rank 0 then rank 1.
 
-For 2048 columns on one MI250, a HIP graph of 25 consecutive in-place
-reductions took 16.5, 24.5 and 99.9 microseconds per reduction at 16, 64
-and 512 rows, respectively. The previous 64-workgroup scalar kernel took
-81.2, 87.1 and 136.3 microseconds. These medians over 11 replays exclude
-expert computation and the HC write.
+By default the register kernel handles up to 16384 elements (eight
+2048-wide rows). Each workgroup uses one wave and at most half of its
+eight-vector tile. Larger sizes use the original vector or scalar kernel.
+Dispatch depends on the element count and alignment, independently of
+batch size and stage.
 
-For contiguous partials on buffered TP2, the default HC write fuses the
-reduction at one row and uses the standalone reduction followed by the HC
-write at two or more rows. To restore fusion through 16 rows, set
-`RADIANCE_CDNA2_HC_WRITE_MAX_ROWS=16`. Pitched partials still use the fused
-path. The separate MoE gather limit is unchanged.
+Set `RADIANCE_CDNA2_TP2_REGISTER_AR=1` to try all eligible register tiles.
+A single wave then covers 32768 elements. Larger workgroups use twelve
+vectors per lane, with separate launch bounds through 256 and 1024 threads.
+At 16 rows the full single-wave tile reduced the time per reduction in
+a 25-node HIP graph from 16.5–16.6 to 14.4–14.5 microseconds. On the AQL
+decode graph, the per-step sum of the shorter rank times rose from 1.40
+to 1.92 ms. In a separate uninstrumented run with the same HC kernels,
+the original reduction achieved 647.79 tokens/s at B16 versus 636.28
+with the full tile.
+
+For contiguous partials that can use this kernel, HC normally runs the
+reduction and residual write separately, even for one row. The MoE gather
+keeps fusion for one row at top-k up to eight. Larger batches can split
+small gathers when the scratch-free `moe` variant is enabled. Pitched
+partials retain fusion. Set these options before loading the model.
+
+* `RADIANCE_CDNA2_TP2_REGISTER_AR=0` restores the previous reduction and
+  dispatch defaults on buffered TP2, including ordinary fusion for one
+  row and gather fusion through 32 slots.
+* `RADIANCE_CDNA2_HC_WRITE_MAX_ROWS=16` forces ordinary fusion through
+  16 rows.
+* `RADIANCE_CDNA2_HC_GATHER_MAX_SLOTS` overrides the contiguous top-k
+  gather fusion limit for k up to eight. Values start at 32. Use `128`
+  for up to 16 rows at top-8 or `256` for up to 32. Above 256 slots the
+  fused kernel uses its existing scratch inverse.
 
 ### BF16 router and shared gate on CDNA2
 
@@ -260,7 +310,8 @@ alternate paths for benchmarking BF16 serving on a same-MI250 TP2 pair.
 | `GDN_AB_MAX_ROWS` | Bound the standalone BF16 a/b specialization for N=32 and K=2048. The default is 6656 rows. Set to 0 for the original GEMM dispatch. |
 | `ATTN_KV_FIRST_MAX_ROWS`, `QSA_DEFER_MAX_ROWS`, `QK_FUSE_MAX_ROWS` | Set the KV-first, deferred QSA key, and fused QK/RoPE row bounds. |
 | `MOE_SILU_MAX_ROWS`, `MOE_GEMV_MAX_ROWS` | Select the upper bounds of fused gate/up plus SwiGLU and ordinary routed GEMV independently. |
-| `HC_WRITE_MAX_ROWS`, `HC_LOCAL_FLAGS_MAX_ROWS` | Extend the fused residual write and on-package local-flag collective. |
+| `TP2_REGISTER_AR=0\|1` | Use the previous buffered TP2 reduction and fusion defaults or enable all eligible register tiles. |
+| `HC_WRITE_MAX_ROWS`, `HC_GATHER_MAX_SLOTS`, `HC_LOCAL_FLAGS_MAX_ROWS` | Extend the fused residual write and on-package local-flag collective. |
 | `HC_DOWN_WAVE_MAX_ROWS`, `HC_UP_WAVE_MAX_ROWS` | Try row-wise Wave64 down and up projections for larger HC chunks. |
 | `HC_DOWN_SPLIT_SLICES=8\|16\|32`, `HC_NORM_SPLIT_BATCH=fused` | Compare a fixed split-K geometry and a fused RMSNorm with injection. |
 

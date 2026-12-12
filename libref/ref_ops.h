@@ -182,6 +182,7 @@ REF_OP_DECL(ref_dequant_w4);
 
 /* ---- gemm and the vocabulary edges */
 REF_OP_DECL(ref_gemm_nt);
+REF_OP_DECL(ref_gemm_nt_bf16_packed_silu);
 REF_OP_DECL(ref_gemm_nt_multi);
 REF_OP_DECL(ref_gemm_nt_bias);
 REF_OP_DECL(ref_gemm_nt_q);
