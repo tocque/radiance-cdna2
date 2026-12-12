@@ -11,6 +11,7 @@
 #include "rad_sample.h"
 #ifdef RAD_CDNA2
 #include "rad_cdna2_moe_limits.h"
+#include "cdna2_attn_kv.h"
 #include "cdna2_qsa.h"
 #endif
 
@@ -72,6 +73,17 @@ int cdna2_shape_logits_packed(const RadParam* p, int n_p, int operand, RadOpdDes
     const int rc = cdna_shape_gemm_nt(p, n_p, operand, out);
     if (rc == RAD_OK && operand == 2) out->dtype = RAD_F32;
     return rc;
+}
+
+int cdna2_shape_attn_kv(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);
+    if (m < 1 || m > 16 * 65535 || k != 2048 || n < 16 || n > 8192 || n % 16 ||
+        (m <= 16 && n >= 512) || dt_act(p, n_p, "dtype") != RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = {opd(RAD_BF16, m, k), opd(RAD_BF16, n, k), opd(RAD_BF16, n, k),
+                               opd(RAD_BF16, m, n), opd(RAD_BF16, m, n)};
+    RAD_SHAPE_PICK(list);
 }
 
 int cdna_shape_gdn_input_ab(const RadParam* p, int n_p, int operand, RadOpdDesc* out)

@@ -14,6 +14,7 @@
 #include "cdna2_variants.h"
 #include "cdna2_qsa.h"
 #include "rad_cdna2_moe_limits.h"
+#include "cdna2_attn_kv.h"
 
 static constexpr char kPluginName[] = "libcdna2";
 static constexpr char kPluginDescription[] =
@@ -192,6 +193,14 @@ static const RadConstraint cGemmM16[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16), C_DIV("K", 8), C_GE("N", 1)
 };
 #ifdef RAD_CDNA2
+static const RadConstraint cAttnKvProj[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16 * 65535), C_EQ("K", 2048),
+    C_GE("N", 16), C_DIV("N", 16), C_LE("N", 496)
+};
+static const RadConstraint cAttnKvProjWide[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 17), C_LE("M", 16 * 65535), C_EQ("K", 2048),
+    C_GE("N", 512), C_DIV("N", 16), C_LE("N", 8192)
+};
 static const RadConstraint cGdnInputAb[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_GE("K", 8), C_DIV("K", 8),
     C_GE("N", 512), C_GE("ab_n", 5), C_LE("ab_n", 511)
@@ -610,6 +619,18 @@ static const RadKernelInfo kKernels[] = {
       "i8 q, f32 scale, bf16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cDequantI8), NOTUNE,
       nullptr, nullptr, cdna_rad_dequant, nullptr, nullptr, nullptr, cdna_shape_dequant },
+#ifdef RAD_CDNA2
+    ROW_DEV_NOTUNE("attn_kv_proj_bf16", "attn_kv_proj", "attn",
+        "Attention K and V projections in one launch over two independent weights",
+        "K=2048, N a multiple of 16 below 512",
+        "BF16 input, weights and outputs, FP32 accumulation",
+        CDNA_PRIO_ONLY, cAttnKvProj, cdna2_rad_attn_kv, nullptr, nullptr, nullptr, cdna2_shape_attn_kv),
+    ROW_DEV_NOTUNE("attn_kv_proj_bf16_wide", "attn_kv_proj", "attn",
+        "Attention K and V projections in one launch over two independent weights",
+        "K=2048, M>=17, N a multiple of 16 from 512 to 8192",
+        "BF16 input, weights and outputs, FP32 accumulation",
+        CDNA_PRIO_ONLY, cAttnKvProjWide, cdna2_rad_attn_kv, nullptr, nullptr, nullptr, cdna2_shape_attn_kv),
+#endif
     { "gemm_nt_bf16_m16", "gemm_nt", "gemm",
 #if defined(RAD_CDNA2)
       "a[M,K] @ b[N,K]^T via direct BF16 Wave64 GEMV or native BF16 MFMA",
