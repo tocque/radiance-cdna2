@@ -523,6 +523,7 @@ Independent hyper-connections, absorbed and dense sink attention, compressed gat
 
 | op | params | operands |
 |---|---|---|
+| `attn_kv_proj` | `M`(range) `N` `K` `dtype` | `x`, `wk`w, `wv`w → `k`, `v` |
 | `attn_kv_sink` | `M`(range) `N` `heads` `head_dim` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_q`, `cu_k`, `sinks`w → `out` |
 | `dfly_sel` | `M`(range) `blocks_in` `blocks` `ratio` `seqs` | `sel`, `nsel`, `src`, `bt`, `pos`, `cu` → `out`, `len`, `count`? |
 | `dsa_query_i8` | `M`(range) `n` `dtype` | `x` → `q`, `scale` |
