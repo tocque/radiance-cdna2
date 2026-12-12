@@ -123,6 +123,31 @@ Larger chunks use a separate row-parallel shared gate. This also applies to
 prefill. The row limits for routed expert GEMV and SwiGLU do not control
 these projections.
 
+### DFlash2 proposal scores on CDNA2
+
+When DFlash2 is enabled and the target has a plain BF16 vocabulary projection,
+the CDNA2 server defaults to `target`. It scores draft hidden states with
+the existing target weights and writes FP32 logits. Each TP2 rank uses its
+own vocabulary shard. The target verifier still computes its own logits
+from the trunk hidden states. The setting does not enable speculation or
+change the number of draft tokens.
+
+For a container with the DFlash2 drafter, set these fields under the model
+to verify four positions per sequence per step.
+
+```yaml
+    num-speculative-tokens: 3
+    plugin-options:
+      qwen4exp_fp8:
+        cdna2-dflash-head: target
+```
+
+`coarse` uses the original 2-bit draft head. `rerank` selects 32 candidates
+per vocabulary shard with that head and rescores them with BF16 weights.
+Conversion keeps the 2-bit copy in the container for both options. Serving
+with `target` skips loading that copy. Quantized target heads retain their
+existing scoring paths.
+
 ### CDNA2 batch-size experiments
 
 Set these environment variables before loading the model. They expose

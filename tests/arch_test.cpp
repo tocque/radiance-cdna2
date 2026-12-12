@@ -2954,7 +2954,7 @@ TEST(a_flash_next_decode_step_orders_its_small_launches) {
     RadBuilder b;
     declare_qwen4exp(b, meta, 0, 2, 64, 4, 3, 200000);
     const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
-    REQUIRE(m.qsa_defer);
+    REQUIRE(m.qsa_defer_rows >= 4);
     auto run = [&](const Kit& k) {
         RadCtx ctx = step_qwen4exp(b, &k.b);
         return ctx.issues;
@@ -19406,6 +19406,36 @@ TEST(moe_cpu_tail_rejects_mixed_i8_gate_up_and_trellis_down) {
         RadBuildCtx ctx = build_ctx();
         REQUIRE_EQ(raon1mini::declare(&b, &meta, &ctx), RAD_OK);
         CHECK(!raon1mini::models[0]->layers[1].moe.ct_ok);
+    }
+}
+
+TEST(qwen4exp_cdna2_dflash2_bf16_head_modes_keep_conversion_portable) {
+    MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+    for (int rank : { 0, 1 }) {
+        for (const char* mode : { "tool", "coarse", "rerank", "target" }) {
+            RadModelMeta meta = *mk.meta();
+            const RadParam opt = RAD_STR("cdna2-dflash-head", mode);
+            if (std::strcmp(mode, "tool")) {
+                meta.options = &opt;
+                meta.n_options = 1;
+            }
+            RadBuilder b;
+            b.encs = { { "output.weight", rad_enc_plain(RAD_BF16) } };
+            declare_qwen4exp(b, meta, rank, 2, 64, 4, 3);
+            const auto& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.have_df && m.dfw.dlog);
+            const bool target = !std::strcmp(mode, "target");
+            const bool rerank = !std::strcmp(mode, "rerank");
+            CHECK_EQ(m.df.w_thead, target ? m.w_lm_head : 0u);
+            CHECK_EQ(m.df.w_lm, rerank ? m.w_lm_head : 0u);
+            CHECK_EQ(m.df.dhead.op_drerank != 0, rerank);
+            CHECK_EQ(m.df.top_w, rerank ? 32 : 8);
+            CHECK_EQ(find_w(b, "dflash.draft_head.weight") != nullptr, !target);
+            const auto& logits = b.bufs[m.dfw.dlog - 1].d;
+            CHECK_EQ(logits.dtype, (uint32_t)(target ? RAD_F32 : RAD_BF16));
+            CHECK_EQ(logits.shape[1], meta.n_vocab / 2);
+            CHECK_EQ(m.df.g.vocab_off, rank * (meta.n_vocab / 2));
+        }
     }
 }
 

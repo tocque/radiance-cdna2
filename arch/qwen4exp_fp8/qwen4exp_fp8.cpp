@@ -109,6 +109,12 @@ static constexpr RadOptionSpec kBf16ExpertTp2 = {
     "Experimentally split BF16 routed experts across rank pairs at TP4"
 };
 
+static constexpr const char* kDflashHeads[] = { "target", "rerank", "coarse" };
+static constexpr RadOptionSpec kCdna2DflashHead = {
+    "cdna2-dflash-head", RAD_OPT_ENUM, "target", kDflashHeads, 3,
+    "Score DFlash2 proposals with the BF16 target head, rerank draft candidates, or keep draft scores"
+};
+
 using namespace rad::arch;
 
 /* The delta net's out projection read into the on-die cache beside its decode recurrent update
@@ -396,13 +402,13 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
 
 /* The DFlash2 drafter: its geometry, KV group, buffers and block. qwen35_fp8's declare_dflash2,
  * reading the same `draft.` keys; only the trunk side differs (the taps are the wide stream's
- * sub-stream means, see Model::op_tap, and the lm_head the rerank reads is this model's int8 one).
+ * sub-stream means, see Model::op_tap, and the candidate head can reuse the trunk's BF16 rows).
  *
  * Nothing is defaulted quietly: a `draft.` config that does not describe a drafter this engine
  * implements is refused by name, because a silently ignored scale factor would only lower
  * acceptance (spec §17). */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
-                           Model& m, int base_layer) {
+                           Model& m, int base_layer, bool cdna2) {
     Names& nm = m.nm;
     Geom   dg{};
     Dflash2::Config dc{};
@@ -511,19 +517,34 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32, {qr, dqs(dg.n_ff)});
     dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
     dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* Candidates are rescored against the target's head when logit_rerank can read its plane:
-     * the served lm_head is int8 rows in the qwen4-35b-a3b and Flash-Next recipes. */
-    {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
+    /* The selector needs scores for the draft hidden states. Use the canonical target
+     * head directly, or rescore the coarse head's top 32 candidates per vocabulary shard.
+     * The target verifier still computes its own logits from the trunk hidden states. */
+    if (Dflash2::head_sharded(dg) || dg.world <= 1) {
+        RadEncoding enc{};
+        const bool known = weight_enc(b, nm.f("output.weight"), &enc) && enc.n_planes > 0;
+        const uint32_t hd = known ? enc.plane[0].dtype : (uint32_t)RAD_DT_INVALID;
+        bool rerank = hd == RAD_F8E4M3 || hd == RAD_I8;
+        if (cdna2 && hd == RAD_BF16 && rad_enc_is(&enc, "plain")) {
+            /* Only the engine resolves plugin options. rad-convert must declare the draft
+             * copy so the same container can serve all three modes and other backends. */
+            const char* mode = rad_param_gets(meta->options, meta->n_options,
+                                               kCdna2DflashHead.key, "coarse");
+            if (!std::strcmp(mode, "target")) m.df.w_thead = m.w_lm_head;
+            else if (!std::strcmp(mode, "rerank")) rerank = true;
+        }
+        if (rerank) {
             m.df.w_lm  = m.w_lm_head;
             m.df.top_w = Dflash2::kRerankR;
         }
     }
+    if (!m.df.w_thead) {
+        dw.dq   = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
+        dw.ds   = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
+        dw.dsum = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
+    }
+    dw.dlog = decl_b(b, nm.f("df_dlog"), m.df.w_thead ? (uint32_t)RAD_F32 : dg.act_dtype,
+                     {sr, Dflash2::head_rows(dg)});
     const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
     dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
     dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
@@ -2201,7 +2222,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the DFlash2 drafter, after op_logits like the MTP head and for the same reason, at
      * absolute layers n_layer.. of its own KV group (where the MTP head would sit). */
     if (m.n_taps > 0) {
-        RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer));
+        RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer, cdna2));
         if (nextn > 0)
             rad_note(b, "the DFlash2 drafter replaces the checkpoint's `mtp.` head, which is not "
                         "loaded");
@@ -2742,9 +2763,10 @@ RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        "checkpoint or GGUF split",
                        { "qwen4exp", "",              0,                         0 },
                        { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
-extern "C" int rad_plugin_option_count() { return 1; }
+extern "C" int rad_plugin_option_count() { return 2; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i == 0 ? &qwen4exp_fp8::kBf16ExpertTp2 : nullptr;
+    if (i == 0) return &qwen4exp_fp8::kBf16ExpertTp2;
+    return i == 1 ? &qwen4exp_fp8::kCdna2DflashHead : nullptr;
 }
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
