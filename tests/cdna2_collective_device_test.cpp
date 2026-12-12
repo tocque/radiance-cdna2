@@ -20,12 +20,14 @@ using rad_devtest::tens;
     if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } \
 } while (0)
 
-constexpr int kCols = 73, kRows = 140;
+constexpr int kCols = 73, kRows = 228;
 constexpr int kGatherCapacity = kRows * kCols, kReduceCapacity = kGatherCapacity * 2;
 // An aligned slot with short and partial stripes interspersed between vector reductions.
 static_assert(kReduceCapacity % 8 == 0);
-constexpr std::array<int, 9> kElems{ kReduceCapacity, 267, 1, 16384, 17907, 2047, 2048, 2049, 16384 };
-constexpr std::array<int, kElems.size()> kRowsUsed{ 1, kRows, 23, 76, 3, 12, 6, 2, 1 };
+constexpr std::array<int, 11> kElems{
+    kReduceCapacity, 267, 1, 16384, 17907, 2047, 2048, 2049, 32768, 32776, 16384,
+};
+constexpr std::array<int, kElems.size()> kRowsUsed{ 1, kRows, 23, 76, 3, 12, 6, 2, 4, 8, 1 };
 
 uint16_t bf16_input(int rank, int pass, int step, int i) {
     // The cancellation on odd elements distinguishes ascending order from pairwise summation.
@@ -172,11 +174,86 @@ struct HcCase {
     bool mixed_top_k = false;
 };
 
+// Compare aligned and mixed-width buffered TP2 reductions with an all-scalar
+// peer reference. Use the same device arithmetic for NaNs and signed zeros.
+void check_ar_stripes(int rank, hipStream_t queue, const RadKernelInfo& reduce,
+                      std::barrier<>& ranks) {
+    constexpr std::array lengths{
+        8, 264, 16376, 16384, 16392, 32768, 65528, 65536, 65544, 98296, 98304, 98312,
+        131064, 131072, 131080, 196600, 196608, 196616, 245752, 245760, 245768, 262144,
+        294904, 294912, 294920, 393216, 786424, 786432, 786440, 2056, 32768,
+    };
+    constexpr uint16_t terms[][2] = {
+        {0x8000, 0x8000}, {0x0000, 0x8000}, {0x7f80, 0xff80}, {0x7f80, 0x3f80},
+        {0x7fc3, 0x3f80}, {0x3f80, 0xffa1}, {0x3f80, 0x3b80}, {0x3f81, 0x3b80},
+    };
+    // Leave room for a one-element offset without misaligning the next input.
+    std::array<size_t, lengths.size() + 1> offsets{};
+    for (size_t i = 0; i < lengths.size(); ++i) offsets[i + 1] = offsets[i] + lengths[i] + 8;
+    const int capacity = *std::max_element(lengths.begin(), lengths.end());
+    const RadParam params[] = {RAD_INT("world_size", 2), RAD_INT("numel", capacity),
+                               RAD_STR("dtype", "bf16"), RAD_INT("exact", 1), RAD_INT("tp_group", 3)};
+    RadArgs ar{};
+    ar.rank = rank;
+    ar.world_size = 2;
+    ar.p = params;
+    ar.n_p = std::size(params);
+    ar.n_t = 1;
+    CHECK(reduce.init(ar.p, ar.n_p, rank, 2, &ar.instance) == RAD_OK);
+    const auto start = [&](size_t step) {
+        // Alternate which peer uses the scalar path on the last two steps.
+        return offsets[step] + (step + 2 >= lengths.size() && int(step % 2) == rank);
+    };
+    std::vector<uint16_t> x(offsets.back(), 0x449a);
+    const Device<uint16_t> inout(x), scalar(x);
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    ranks.arrive_and_wait();
+    hipcheck(hipStreamBeginCapture(queue, hipStreamCaptureModeThreadLocal), "capture TP2 stripes");
+    for (size_t step = 0; step < lengths.size(); ++step) {
+        for (uint16_t* p : {inout.p + start(step), scalar.p + offsets[step] + 1}) {
+            const RadTensor t = tens(p, RAD_BF16, {lengths[step]});
+            ar.t = &t;
+            CHECK(reduce.launch(&ar, queue) == RAD_OK);
+        }
+    }
+    hipcheck(hipStreamEndCapture(queue, &graph), "end TP2 stripes");
+    ranks.arrive_and_wait();
+    hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate TP2 stripes");
+    for (int pass = 0; pass < 3; ++pass) {
+        auto ref = x;
+        for (size_t step = 0; step < lengths.size(); ++step) {
+            for (int i = 0; i < lengths[step]; ++i) {
+                const auto value = i < (int)std::size(terms) ? terms[i][rank] :
+                    bf16_input(rank, pass, (int)step, i);
+                x[start(step) + i] = ref[offsets[step] + 1 + i] = value;
+            }
+        }
+        const size_t bytes = x.size() * sizeof(x[0]);
+        hipcheck(hipMemcpyAsync(inout.p, x.data(), bytes, hipMemcpyHostToDevice, queue));
+        hipcheck(hipMemcpyAsync(scalar.p, ref.data(), bytes, hipMemcpyHostToDevice, queue));
+        hipcheck(hipGraphLaunch(exec, queue), "replay TP2 stripes");
+        hipcheck(hipStreamSynchronize(queue), "finish TP2 stripes");
+        const auto got = inout.get();
+        const auto expected = scalar.get();
+        for (size_t step = 0; step < lengths.size(); ++step) {
+            std::copy_n(expected.data() + offsets[step] + 1, lengths[step], x.data() + start(step));
+        }
+        CHECK(got == x);
+    }
+    hipcheck(hipGraphExecDestroy(exec), "destroy TP2 stripes executable");
+    hipcheck(hipGraphDestroy(graph), "destroy TP2 stripes graph");
+    reduce.fini(ar.instance);
+}
+
 void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>& ranks) {
     constexpr int n = 2048, hc = 4, top_k = 8, max_rows = 64;
     constexpr int max_slots = max_rows * top_k;
     constexpr std::array cases{
         HcCase{1, HcInput::GatherBf16, true, true},
+        HcCase{2, HcInput::GatherF32, false},
+        HcCase{3, HcInput::GatherBf16, false, true},
+        HcCase{3, HcInput::GatherBf16, true},
         HcCase{4, HcInput::GatherBf16, false, true},
         HcCase{5, HcInput::GatherF32, false, true},
         HcCase{8, HcInput::GatherBf16, false, true},
@@ -241,6 +318,8 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     CHECK(k.reduce_write.init(a.p, a.n_p, rank, world, &a.instance) == RAD_OK);
     CHECK(k.gather_reduce_write.init(ag.p, ag.n_p, rank, world, &ag.instance) == RAD_OK);
 
+    if (world == 2) check_ar_stripes(rank, queue, k.reduce, ranks);
+
     std::vector<uint16_t> x(cases.size() * xstep, padding), y(cases.size() * ystep);
     std::vector<uint16_t> h(cases.size() * hstep), inj(cases.size() * istep);
     std::vector<uint16_t> experts(cases.size() * estep), shared(x.size());
@@ -300,16 +379,23 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
             gt[7] = hx;
             auto params = std::to_array(gather_p);
             params.front() = RAD_INT("top_k", case_top_k);
+            params[1] = RAD_INT("M", M);
             RadArgs fused = ag;
             fused.p = params.data();
             fused.t = gt.data();
             fused.n_t = gt.size();
+            // Small gathers must also work when the graph allocated no inverse.
+            fused.scratch_bytes = k.gather_reduce_write.scratch(&fused);
+            CHECK(fused.scratch_bytes <= ag.scratch_bytes);
+            if (slots <= 32 && case_top_k <= 8) CHECK(fused.scratch_bytes == 0);
+            if (!fused.scratch_bytes) fused.scratch = nullptr;
             CHECK(k.gather_reduce_write.launch(&fused, queue) == RAD_OK);
 
             gt[5] = yr;
             RadArgs base = fused;
             base.n_t = 6;
             base.scratch = scratch.p + max_slots;
+            base.scratch_bytes = ag.scratch_bytes;
             CHECK(k.gather.launch(&base, queue) == RAD_OK);
         }
         ar.t = &yr;
