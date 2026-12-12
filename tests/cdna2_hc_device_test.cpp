@@ -16,7 +16,6 @@ using rad_devtest::tens;
 constexpr int kWidth = 2048;
 constexpr int kStreams = 4;
 constexpr int kLowRank = 256;
-constexpr int kHidden = kWidth * kStreams;
 constexpr int kGuard = 16;
 constexpr uint16_t kSentinel = 0x7fc1;
 
@@ -95,21 +94,24 @@ void compare(const char* operand, const std::vector<uint16_t>& got,
 
 void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stream, int rows,
             bool inject, bool f32_gain, bool odd_pitch, std::ofstream* output,
-            bool stress_exponents = true, int lowrank = kLowRank)
+            bool stress_exponents = true, int lowrank = kLowRank, int width = kWidth,
+            bool write_first = false)
 {
-    constexpr int x_pitch = kWidth + 11;
+    const int hidden = width * kStreams;
+    const int x_pitch = width + 11;
     constexpr int inject_pitch = kStreams + 3;
     const int up_pitch = lowrank + (odd_pitch ? 5 : 8);
-    const int h_pitch = kHidden + (odd_pitch ? 3 : 16);
-    const int down_pitch = kHidden + (odd_pitch ? 5 : 8);
-    const int injw_pitch = kHidden + (odd_pitch ? 7 : 24);
-    auto h = matrix(rows, kHidden, h_pitch, 13643, 1.0f);
-    auto down = matrix(lowrank, kHidden, down_pitch, 384, 0.03125f);
-    auto up = matrix(kHidden, lowrank, up_pitch, 7177, 0.25f);
-    auto injw = matrix(kStreams, kHidden, injw_pitch, 5001, 0.0625f);
-    auto x = guarded(rows, x_pitch);
+    const int h_pitch = hidden + (odd_pitch ? 3 : 16);
+    const int down_pitch = hidden + (odd_pitch ? 5 : 8);
+    const int injw_pitch = hidden + (odd_pitch ? 7 : 24);
+    auto h = matrix(rows, hidden, h_pitch, 13643, 1.0f);
+    auto down = matrix(lowrank, hidden, down_pitch, 384, 0.03125f);
+    auto up = matrix(hidden, lowrank, up_pitch, 7177, 0.25f);
+    auto injw = matrix(kStreams, hidden, injw_pitch, 5001, 0.0625f);
+    auto x = write_first ? matrix(rows, width, x_pitch, 987, 0.5f) : guarded(rows, x_pitch);
+    auto prev = matrix(rows, kStreams, inject_pitch, 294, 1.5f);
     auto inj = guarded(rows, inject_pitch);
-    std::vector<float> gain(kHidden);
+    std::vector<float> gain(hidden);
     uint32_t gain_seed = 48709;
     for (float& v : gain) v = sample(gain_seed, 0.375f) + 0.00093f;
 
@@ -121,9 +123,9 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
             auto* row = h.data() + kGuard + r * h_pitch;
             row[0] = rad_f32_to_bf16((r + 1) * 0x1p-27f);
             row[1] = rad_f32_to_bf16(-(r + 1) * 0x1p-27f);
-            for (int j = 0; j < kWidth; ++j) {
-                row[kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[kWidth + j]) * 0x1p20f);
-                row[2 * kWidth + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[2 * kWidth + j]) * 0x1p-11f);
+            for (int j = 0; j < width; ++j) {
+                row[width + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[width + j]) * 0x1p20f);
+                row[2 * width + j] = rad_f32_to_bf16(rad_bf16_to_f32(row[2 * width + j]) * 0x1p-11f);
             }
         }
         for (int j = 0; j < lowrank; ++j) {
@@ -133,31 +135,34 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
         }
     }
 
-    std::vector<uint16_t> gain_bf16(kHidden);
+    std::vector<uint16_t> gain_bf16(hidden);
     std::transform(gain.begin(), gain.end(), gain_bf16.begin(), [](float v) { return rad_f32_to_bf16(v); });
     const Device<uint16_t> dh(h), dd(down), du(up), diw(injw), dx(x), dinj(inj), dwb(gain_bf16);
     const Device<float> dwf(gain);
+    const Device<uint16_t> dprev(prev);
     const auto tensors = [&](uint16_t* hv, float* wf, uint16_t* wb, uint16_t* dv, uint16_t* uv,
-                             uint16_t* iwv, uint16_t* xv, uint16_t* iv) {
+                             uint16_t* iwv, uint16_t* xv, uint16_t* iv, uint16_t* pv) {
         return std::array{
-            tens(hv + kGuard, RAD_BF16, {rows, kHidden}, {h_pitch, 1}),
-            f32_gain ? tens(wf, RAD_F32, {kHidden}) : tens(wb, RAD_BF16, {kHidden}),
-            tens(dv + kGuard, RAD_BF16, {lowrank, kHidden}, {down_pitch, 1}),
-            tens(uv + kGuard, RAD_BF16, {kHidden, lowrank}, {up_pitch, 1}),
-            inject ? tens(iwv + kGuard, RAD_BF16, {kStreams, kHidden}, {injw_pitch, 1}) : RadTensor{},
-            tens(xv + kGuard, RAD_BF16, {rows, kWidth}, {x_pitch, 1}),
+            tens(hv + kGuard, RAD_BF16, {rows, hidden}, {h_pitch, 1}),
+            f32_gain ? tens(wf, RAD_F32, {hidden}) : tens(wb, RAD_BF16, {hidden}),
+            tens(dv + kGuard, RAD_BF16, {lowrank, hidden}, {down_pitch, 1}),
+            tens(uv + kGuard, RAD_BF16, {hidden, lowrank}, {up_pitch, 1}),
+            inject ? tens(iwv + kGuard, RAD_BF16, {kStreams, hidden}, {injw_pitch, 1}) : RadTensor{},
+            tens(xv + kGuard, RAD_BF16, {rows, width}, {x_pitch, 1}),
             inject ? tens(iv + kGuard, RAD_BF16, {rows, kStreams}, {inject_pitch, 1}) : RadTensor{},
+            RadTensor{}, RadTensor{}, RadTensor{}, RadTensor{},
+            tens(pv + kGuard, RAD_BF16, {rows, kStreams}, {inject_pitch, 1}),
         };
     };
     const auto host = tensors(h.data(), gain.data(), gain_bf16.data(), down.data(), up.data(),
-                              injw.data(), x.data(), inj.data());
-    const auto device = tensors(dh.p, dwf.p, dwb.p, dd.p, du.p, diw.p, dx.p, dinj.p);
-    const auto params = { RAD_INT("M", rows), RAD_INT("n", kWidth), RAD_INT("hc", kStreams),
+                              injw.data(), x.data(), inj.data(), prev.data());
+    const auto device = tensors(dh.p, dwf.p, dwb.p, dd.p, du.p, diw.p, dx.p, dinj.p, dprev.p);
+    const auto params = { RAD_INT("M", rows), RAD_INT("n", width), RAD_INT("hc", kStreams),
                           RAD_INT("lowrank", lowrank), RAD_STR("dtype", "bf16"), RAD_STR("mix", "bf16"),
                           RAD_F64("eps", 1e-6), RAD_F64("wadd", 1.0) };
     RadArgs args{};
     args.t = host.data();
-    args.n_t = host.size();
+    args.n_t = write_first ? host.size() : 7;
     args.p = params.begin();
     args.n_p = params.size();
     check(ref.launch(&args, nullptr), ref.name);
@@ -170,15 +175,29 @@ void verify(const RadKernelInfo& gpu, const RadKernelInfo& ref, hipStream_t stre
     const Device<uint8_t> scratch(std::vector<uint8_t>(args.scratch_bytes + 2 * scratch_guard,
                                                        scratch_sentinel));
     args.scratch = scratch.p + scratch_guard;
-    check(gpu.launch(&args, stream), gpu.name);
-    hipcheck(hipStreamSynchronize(stream), "finish HC read");
-    require(dh.get() == h, "HC read modified hidden input");
+    if (write_first) {
+        hipGraph_t graph{};
+        hipGraphExec_t exec{};
+        hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture HC write/read");
+        check(gpu.launch(&args, stream), gpu.name);
+        hipcheck(hipStreamEndCapture(stream, &graph), "finish HC capture");
+        hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate HC graph");
+        hipcheck(hipGraphLaunch(exec, stream), "replay HC write/read");
+        hipcheck(hipStreamSynchronize(stream), "finish HC replay");
+        hipcheck(hipGraphExecDestroy(exec), "destroy HC replay");
+        hipcheck(hipGraphDestroy(graph), "destroy HC graph");
+        require(dprev.get() == prev, "HC modified previous injection");
+    } else {
+        check(gpu.launch(&args, stream), gpu.name);
+        hipcheck(hipStreamSynchronize(stream), "finish HC read");
+    }
+    require(dh.get() == h, "HC residual differs from reference");
     const auto scratch_data = scratch.get();
     const auto untouched = [](uint8_t v) { return v == scratch_sentinel; };
     require(std::all_of(scratch_data.begin(), scratch_data.begin() + scratch_guard, untouched) &&
             std::all_of(scratch_data.end() - scratch_guard, scratch_data.end(), untouched),
             "HC read modified scratch guards");
-    compare("mixed output", dx.get(), x, rows, kWidth, x_pitch, output);
+    compare("mixed output", dx.get(), x, rows, width, x_pitch, output);
     compare("injection gates", dinj.get(), inj, inject ? rows : 0, kStreams, inject_pitch, output);
 }
 
@@ -232,11 +251,11 @@ int main(int argc, char** argv)
     }
     std::fprintf(stderr, "HC read M=4 inject=1 gain=f32 with odd pitches\n");
     verify(*gpu, *ref, stream, 4, true, true, true, output);
-    for (int rows : {8, 16, 17}) {
+    for (int rows : {8, 15, 16, 17, 18}) {
         std::fprintf(stderr, "HC read M=%d inject=1 gain=f32\n", rows);
         verify(*gpu, *ref, stream, rows, true, true, false, output);
     }
-    for (int rows : {32, 33}) {
+    for (int rows : {32, 33, 64}) {
         std::fprintf(stderr, "HC read M=%d inject=1 gain=f32\n", rows);
         verify(*gpu, *ref, stream, rows, true, true, false, output, false);
     }
@@ -246,6 +265,17 @@ int main(int argc, char** argv)
     // A smaller projection keeps the reference check focused on chunk indexing.
     std::fprintf(stderr, "HC read M=261 lowrank=32 inject=1 gain=bf16 with odd pitches\n");
     verify(*gpu, *ref, stream, 261, true, false, true, output, false, 32);
+    // Both the small and split-K tails must use the second chunk's injection offset.
+    for (int rows : {259, 261})
+        verify(*gpu, *ref, stream, rows, true, false, false, output, false);
+    // Last output read has no injection. Check a partial channel tile separately.
+    verify(*gpu, *ref, stream, 16, false, false, false, output);
+    verify(*gpu, *ref, stream, 17, true, true, true, output, false, 128, kWidth + 8);
+    const auto* wr = cdna2.row("hc_write_read_bf16");
+    const auto* wr_ref = libref.row("ref_hc_write_read");
+    require(wr && wr->launch && wr->scratch && wr_ref && wr_ref->launch, "missing HC write/read rows");
+    for (int rows : {16, 17})
+        verify(*wr, *wr_ref, stream, rows, true, false, false, output, false, kLowRank, kWidth, true);
     hipcheck(hipStreamDestroy(stream), "destroy HC stream");
     if (output) {
         output_file.close();
