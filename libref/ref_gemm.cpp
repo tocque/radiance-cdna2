@@ -544,6 +544,36 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
 int ref_gemm_nt(const RadArgs* a, RadStream) {
     return gemm_nt_impl(a, false, "N", "K");
 }
+
+/* The oracle has already inverted the device weight layout. Use the two host rows
+ * with a real BF16 intermediate so both gate and up round before the product. */
+int ref_gemm_nt_bf16_packed_silu(const RadArgs* a, RadStream s) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &w = a->t[1], &y = a->t[2];
+    if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
+    const int64_t N = p_int(a, "N", 0), K = p_int(a, "K", 0);
+    if (N < 2 || N % 2 || K < 1 || w.rank != 2 || w.shape[0] != N || w.shape[1] != K ||
+        numel(&y) % (N / 2)) return RAD_E_SHAPE;
+    const int64_t M = band_rows(rows_of(&y, N / 2), p_int(a, "M", 0));
+    if (M < 1 || rows_of(&x, K) < M || M > INT64_MAX / N) return RAD_E_SHAPE;
+
+    std::vector<uint16_t> buf((size_t)(M * N));
+    const RadTensor gu{ buf.data(), RAD_BF16, 2, { M, N }, { N, 1 } };
+    const RadTensor proj[] = { x, w, gu };
+    RadArgs args = *a;
+    args.t = proj;
+    args.n_t = 3;
+    RAD_REF_TRY(ref_gemm_nt(&args, s));
+
+    const RadTensor mul[] = { gu, y };
+    const RadParam n = RAD_INT("n", N / 2);
+    args.t = mul;
+    args.n_t = 2;
+    args.p = &n;
+    args.n_p = 1;
+    return ref_silu_mul(&args, s);
+}
+
 /* Up to three gemm_nt at one M, K and dtype in one launch. Each slice is gemm_nt_impl over its
  * own weight, output and activation (a0, or a1 when src<i> is 1), so its bytes are gemm_nt's for
  * that linear alone; nothing is shared between slices. */

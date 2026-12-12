@@ -471,6 +471,10 @@ struct MoeQ {
      * every step. */
     int64_t    sh_down_first_lo = 0, sh_down_first_hi = 0;
     LinearQ    sh_gate_up{}, sh_down{};
+    rad_op     op_sh_packed_silu = 0;
+    bool shared_packed_silu(int64_t rows) const {
+        return op_sh_packed_silu && sh_gate_up.uses_packed(rows);
+    }
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
     /* `op_scatter` is moe_scatter_inv and `op_gather` moe_gather_inv: the sort writes `w.inv` and
      * the gather reads it (Wire::inv). */
@@ -1911,6 +1915,21 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, sact, c.rows,
                                    sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
+        // Reuse the exact packed view and row range of this rank's gate/up.
+        // Preserve an explicit tuning override on the unfused projection.
+        const char* tune = std::getenv("RADIANCE_TUNE");
+        const bool pinned = tune && (std::string(";") + tune).find(";gemm_nt_bf16_packed:") !=
+                                     std::string::npos;
+        if (!pinned && sh_gate_up.op_packed && sh_gate_up.K == 2048 && sh_gate_up.N % 32 == 0 &&
+            sh_gate_up.packed.split == 8 && sh_gate_up.packed.chains == 2 &&
+            gq_sh.bf16 && !gq_sh.situ && !gq_sh.clipped && !c.swiglu_step && !c.swiglu_quant &&
+            !probe_buf_wants(nm.f("moe_sgu")) && rad_op_declared(b, "gemm_nt_bf16_packed_silu")) {
+            op_sh_packed_silu = rw(b, RAD_OP_OPT(b, "gemm_nt_bf16_packed_silu",
+                RAD_PARAMS(RAD_RANGE("M", sh_gate_up.packed_first, sh_gate_up.packed_last),
+                           RAD_INT("N", sh_gate_up.N), RAD_INT("K", sh_gate_up.K),
+                           RAD_STR("dtype", "bf16")),
+                RAD_WEIGHTS(sh_gate_up.w_packed)), { w.h.x }, { w.sff.x });
+        }
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
          * quantiser into its epilogue, to 16 rows: one launch a layer less than the pair, which
          * stays declared for longer steps, other encodings and a clamped product. */
@@ -2149,7 +2168,10 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
     }
-    if (op_sh_gated && rows <= sh_gated_rows)
+    if (shared_packed_silu(rows))
+        RAD_ISSUE_N(c_, op_sh_packed_silu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_W(sh_gate_up.w_packed), brow_slice(w.sff.x, r0, rows, c.n_ff_shared));
+    else if (op_sh_gated && rows <= sh_gated_rows)
         RAD_ISSUE_N(c_, op_sh_gated, rows, brow_slice(w.h.cq(), r0, rows, g.n_embd),
                     brow_slice(w.h.cs(), r0, rows, g.n_embd / RAD_SCALE_GROUP), RAD_W(sh_gate_up.w),
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
@@ -2333,7 +2355,8 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0 && !sh_router) beside->fn(c_, beside->arg);
     if (!gu_silu) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    if (shared && !shared_packed_silu(rows) && !(op_sh_gated && rows <= sh_gated_rows))
+        gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
      * but the card launches the arm only once every block of the routed GEMM is on it; at a

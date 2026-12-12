@@ -118,6 +118,10 @@ static const RadKernelInfo kQsaWorkBkeyTail = ROW_DEV_NOTUNE(
     CDNA_PRIO_ONLY, cQsaWorkBkeyTail, cdna2_rad_qsa_work_bkey_tail,
     nullptr, nullptr, nullptr, cdna2_shape_qsa_work_bkey_tail);
 
+static const RadConstraint cCdna2GemmPackedSilu[] = {
+    C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16 * 65535), C_GE("N", 32), C_DIV("N", 32),
+    C_EQ("K", 2048),
+};
 static const RadConstraint cCdna2GemmPacked[] = {
     C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 16 * 65535), C_GE("N", 16), C_DIV("N", 16),
     C_GE("K", 32), C_DIV("K", 32),
@@ -1075,6 +1079,13 @@ static const RadKernelInfo kKernels[] = {
       NELEM(tCdna2GemmPacked), cdna2_tune_gemm_packed,
       nullptr, nullptr, cdna2_rad_gemm_packed, nullptr, cdna2_layout_gemm_packed,
       cdna2_relayout_gemm_packed, cdna_shape_gemm_nt, cdna2_unrelayout_gemm_packed },
+    { "gemm_nt_bf16_packed_silu", "gemm_nt_bf16_packed_silu", "gemm",
+      "Paired gate/up BF16 MFMA projection with SwiGLU in the epilogue",
+      "16-row tiles, N divisible by 32, K=2048, eight-way split with two chains",
+      "BF16 inputs, FP32 accumulation, BF16 projections and product",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cCdna2GemmPackedSilu), NOTUNE,
+      nullptr, nullptr, cdna2_rad_gemm_packed_silu, nullptr, cdna2_layout_gemm_packed,
+      cdna2_relayout_gemm_packed, cdna2_shape_gemm_packed_silu, cdna2_unrelayout_gemm_packed },
     { "logits_gemm_bf16_packed", "logits_gemm_bf16_packed", "vocab",
       "Weight-paired BF16 MFMA logits projection with K split among Wave64s",
       "16-row tiles, N divisible by 16, K divisible by 32",

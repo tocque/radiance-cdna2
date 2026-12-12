@@ -19708,3 +19708,43 @@ TEST(qwen4exp_cdna2_packed_tp2_preserves_shards_and_dispatches_the_matching_view
         }
     }
 }
+
+TEST(qwen4exp_shared_silu_uses_the_same_packed_view_and_preserves_fallbacks) {
+    const auto meta = qwen4_moe_35b_a3b_meta();
+    const char* name = "gemm_nt_bf16_packed_silu";
+    enum Support { Served, Absent, Unresolved, Probe, Pinned };
+    for (int rank : { 0, 1 }) for (Support mode : { Served, Absent, Unresolved, Probe, Pinned }) {
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        if (mode == Absent) b.undeclared.insert(name);
+        if (mode == Unresolved) b.refuse.insert(name);
+        auto build = qwen4exp_ctx(rank, 2, 256, 129, 0, 2048);
+        if (mode == Probe) ::setenv("RADIANCE_DUMP_BUF", "moe_sgu:1", 1);
+        if (mode == Pinned) ::setenv("RADIANCE_TUNE", "gemm_nt_bf16_packed:tune_split=4", 1);
+        const int rc = qwen4exp_fp8::declare(&b, &meta, &build);
+        if (mode == Probe) ::unsetenv("RADIANCE_DUMP_BUF");
+        if (mode == Pinned) ::unsetenv("RADIANCE_TUNE");
+        REQUIRE_OK(rc);
+        const auto& mlp = qwen4exp_fp8::g_model[rank].layers[0].mlp;
+        const auto& gu = mlp.sh_gate_up;
+        REQUIRE(gu.op_packed && gu.w_packed && mlp.gq_sh.op);
+        CHECK_EQ(mlp.op_sh_packed_silu != 0, mode == Served);
+        for (int rows : { 1, 2, 4, 5, 16, 17, 64, 65, 128, 129 }) {
+            const auto k = kit(b, std::vector<int>(rows, 1), {});
+            const auto ctx = step_qwen4exp(b, &k->b, rank, 2, true);
+            const bool packed = rows >= 2 && rows <= 128;
+            const bool fused = mode == Served && packed;
+            CHECK_EQ(issue_index(ctx, gu.op) >= 0, !packed);
+            CHECK_EQ(issue_index(ctx, gu.op_packed) >= 0, packed && !fused);
+            CHECK_EQ(issue_index(ctx, mlp.gq_sh.op) >= 0, !fused);
+            if (!mlp.op_sh_packed_silu) continue;
+            const int i = issue_index(ctx, mlp.op_sh_packed_silu);
+            CHECK_EQ(i >= 0, fused);
+            if (!fused) continue;
+            REQUIRE(i >= 0 && ctx.issues[i].opd.size() == 3);
+            CHECK_EQ(ctx.issues[i].n, rows);
+            CHECK_EQ(ctx.issues[i].opd[1].handle, gu.w_packed);
+            CHECK_EQ(ctx.issues[i].opd[2].handle, mlp.w.sff.x);
+        }
+    }
+}

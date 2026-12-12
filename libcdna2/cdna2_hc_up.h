@@ -1,9 +1,11 @@
-/* Qwen4 BF16 HC up projection and mix for one to four decode or verify rows. */
+/* Qwen4 BF16 HC up projection and mix for decode, verification and prefill. */
 #ifndef CDNA2_HC_UP_H
 #define CDNA2_HC_UP_H
 
 #include "cdna_common.h"
 #include "cdna_launch.h"
+#include "cdna2_mfma.h"
+#include "cdna2_hc_norm.h"
 
 namespace {
 
@@ -12,6 +14,72 @@ constexpr int kHcUpStreams = 4;
 constexpr int kHcUpRank = 256;
 constexpr int kHcUpThreads = 256;
 constexpr int kHcUpWaves = kHcUpThreads / kWave;
+
+/* Unsplit HC products keep a single FP32 accumulator in the original K
+ * order. Both pointers already include the lane's four-element K offset.
+ * The caller selects Fetch so the K dimension is a multiple of Fetch * 16. */
+template <int Fetch>
+__device__ __forceinline__ v4float cdna2_hc_project(const uint16_t* act, const uint16_t* weight,
+                                                     int length)
+{
+    constexpr int tile = 16;
+    v4float acc{};
+#pragma nounroll
+    for (int k = 0; k < length; k += Fetch * tile) {
+        cdna2_bf16x4 a[Fetch], b[Fetch];
+#pragma unroll
+        for (int i = 0; i < Fetch; ++i) {
+            __builtin_memcpy(&a[i], act + k + tile * i, sizeof(a[i]));
+            __builtin_memcpy(&b[i], weight + k + tile * i, sizeof(b[i]));
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+#endif
+#pragma unroll
+        for (int i = 0; i < Fetch; ++i)
+            acc = cdna2_mfma_bf16(a[i], b[i], acc);
+    }
+    return acc;
+}
+
+/* One 16x16 output tile per wave, one wave per residual stream. Keep the
+ * original K order and round each sigmoid to BF16 before sharing the gates.
+ * All four waves then consume a different row of each four-row MFMA group. */
+template <int Fetch>
+__global__ void __launch_bounds__(kHcUpThreads)
+cdna2_hc_up_mix_kernel(const uint16_t* __restrict__ d, const uint16_t* __restrict__ up,
+                       const uint16_t* __restrict__ norms, uint16_t* __restrict__ x,
+                       int rows, int channels, int rank, int64_t weight_ld, int64_t xrow)
+{
+    constexpr int tile = 16;
+    static_assert(kHcUpWaves == kHcUpStreams);
+    const int hidden = kHcUpStreams * channels;
+    __shared__ float gates[kHcUpStreams][4][kWave];
+    const int lane = threadIdx.x % kWave, stream = threadIdx.x / kWave;
+    const int col = blockIdx.x * tile + lane % tile;
+    const int base = blockIdx.y * tile, group = lane / tile;
+    // Tail lanes still participate in MFMA and the barrier. Duplicate a
+    // valid input row and column and mask only the final stores.
+    const int src = base + lane % tile < rows ? base + lane % tile : base;
+    const auto* act = d + int64_t(src) * rank + 4 * group;
+    const auto* weight = up + (stream * channels + (col < channels ? col : 0)) * weight_ld + 4 * group;
+    const v4float acc = cdna2_hc_project<Fetch>(act, weight, rank);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float gate = 1.0f / (1.0f + expf(-acc[i]));
+        gates[stream][i][lane] = bf16_to_f32(cdna2_hc_norm_to_bf16(gate));
+    }
+    __syncthreads();
+    const int row = base + 4 * group + stream;
+    if (row >= rows || col >= channels) return;
+    const auto* norm = norms + int64_t(row) * hidden + col;
+    float v = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kHcUpStreams; ++s)
+        v = fmaf(gates[s][stream][lane], bf16_to_f32(norm[s * channels]), v);
+    x[row * xrow + col] = cdna2_hc_norm_to_bf16(v * 0.25f);
+}
+
 using HcUpPair = float [[clang::ext_vector_type(2)]];
 
 __device__ __forceinline__ HcUpPair cdna2_hc_up_unpack(uint32_t bits)

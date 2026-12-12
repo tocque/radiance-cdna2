@@ -71,6 +71,16 @@ int cdna2_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int operand, RadO
     RAD_SHAPE_PICK(list);
 }
 
+int cdna2_shape_gemm_packed_silu(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
+{
+    const int64_t m = pi(p, n_p, "M", 0), n = pi(p, n_p, "N", 0), k = pi(p, n_p, "K", 0);
+    if (m <= 0 || m > 16 * 65535 || n <= 0 || n > INT32_MAX || n % 32 || k != 2048 ||
+        dt_par(p, n_p, "dtype") != RAD_BF16)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc list[] = { opd(RAD_BF16, m, k), opd(RAD_BF16, n, k), opd(RAD_BF16, m, n / 2) };
+    RAD_SHAPE_PICK(list);
+}
+
 int cdna2_shape_logits_packed(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 {
     const int rc = cdna_shape_gemm_nt(p, n_p, operand, out);

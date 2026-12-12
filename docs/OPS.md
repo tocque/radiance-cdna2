@@ -142,6 +142,7 @@ Dense, quantised, trellis (`exl3i`), GGML and batched matrix multiplications.
 |---|---|---|
 | `gemm_nt` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
 | `gemm_nt_bf16_packed` | `M`(range) `N` `K` `dtype` `mfma_split`/opt `mfma_chains`/opt `nt`/opt `mfma_banked`/opt | `a`, `b`w → `y` |
+| `gemm_nt_bf16_packed_silu` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
 | `gemm_nt_multi` | `M`(range) `K` `N0` `N1`/opt `N2`/opt `dtype` `src0`/opt `src1`/opt `src2`/opt | `a0`, `b0`w, `b1`w?, `b2`w?, `y0`, `y1`?, `y2`?, `a1`? |
 | `gemm_nt_f32` | `M`(range) `N` `K` `dtype` `w_dtype`:str/opt | `a`, `b`w → `y` |
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
