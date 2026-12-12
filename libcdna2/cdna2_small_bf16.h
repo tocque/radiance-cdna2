@@ -5,26 +5,14 @@
 #include "cdna2_mfma.h"
 #include "cdna2_variants.h"
 #include "cdna_launch.h"
-#include <charconv>
-#include <cstring>
+#include "cdna2_row_limit.h"
 #include <type_traits>
 
 namespace {
 
-inline int cdna2_bf16_row_limit(const char* name, int default_rows, int max_rows)
-{
-    const char* value = std::getenv(name);
-    if (!value) return default_rows;
-    const char* end = value + std::strlen(value);
-    int rows = 0;
-    const auto parsed = std::from_chars(value, end, rows);
-    return parsed.ec == std::errc{} && parsed.ptr == end && rows >= 0 && rows <= max_rows
-        ? rows : default_rows;
-}
-
 inline bool cdna2_wide_rowsplit(int64_t m, int64_t n, int64_t k)
 {
-    static const int limit = cdna2_bf16_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
+    static const int limit = cdna2_row_limit("RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS", 0, 16 * 65535);
     return m > 0 && m <= limit && (n < 512 || (k == 2048 && (n == 512 || n == 640)));
 }
 

@@ -92,6 +92,57 @@ void run(const KernelPlugin& plugin, const char* name, std::initializer_list<Rad
     hipcheck(hipStreamSynchronize(stream), "finish launch");
 }
 
+// Exercise both row-major scale groups and both sides of the GEMV and tiled cutovers.
+// Small codes and dyadic scales make the scalar result independent of reduction order.
+void draft_i8(const KernelPlugin& plugin, hipStream_t stream)
+{
+    for (int group : { 128, 256 }) {
+        for (int m : { 1, 2, 4, 5, 8, 15, 16, 17, 31, 32, 48, 63, 64, 65, 96, 128 }) {
+            const int groups = (m & 1) ? 5 : 8, k = group * groups, n = (m & 1) ? 137 : 256;
+            const int lda = k + (m == 31 ? 3 : 16), ldy = n + 9;
+            std::vector<int8_t> a(m * lda), b(n * k);
+            std::vector<float> sa(m * groups);
+            std::vector<uint16_t> sb(n * groups);
+            uint32_t rng = 0x469bc7e1;
+            auto code = [&] {
+                rng = 1664525u * rng + 1013904223u;
+                return (int8_t)((int)(rng >> 27) - 16);
+            };
+            std::generate(a.begin(), a.end(), code);
+            std::generate(b.begin(), b.end(), code);
+            for (size_t i = 0; i < sa.size(); ++i) sa[i] = (1 + i % 4) * 0.125f;
+            for (size_t i = 0; i < sb.size(); ++i) sb[i] = rad_f32_to_bf16((1 + i % 7) * 0.0625f);
+            const Device<int8_t> da(a), db(b);
+            const Device<float> dsa(sa);
+            const Device<uint16_t> dsb(sb), dy(std::vector<uint16_t>(m * ldy + 32, kBf16Sentinel));
+            const char* name = group == 128
+                ? (m <= 64 ? "gemm_nt_q_i8a8_m16" : "gemm_nt_q_i8a8_tiled")
+                : (m <= 64 ? "gemm_nt_q_iq8r_m16" : "gemm_nt_q_iq8r_tiled");
+            run(plugin, name, { tens(da.p, RAD_I8, { m, k }, { lda, 1 }),
+                                tens(dsa.p, RAD_F32, { m, groups }), tens(db.p, RAD_I8, { n, k }),
+                                tens(dsb.p, RAD_BF16, { n, groups }),
+                                tens(dy.p, RAD_BF16, { m, n }, { ldy, 1 }) },
+                { RAD_INT("M", m), RAD_INT("N", n), RAD_INT("K", k),
+                  RAD_STR("dtype", "i8a8h"), RAD_INT("group", group) }, stream, false);
+            const auto got = dy.get();
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    float ref = 0;
+                    for (int g = 0; g < groups; ++g) {
+                        int dot = 0;
+                        for (int t = g * group; t < (g + 1) * group; ++t)
+                            dot += a[i * lda + t] * b[j * k + t];
+                        ref += dot * (sa[i * groups + g] * rad_bf16_to_f32(sb[j * groups + g]));
+                    }
+                    CHECK(got[i * ldy + j] == rad_f32_to_bf16(ref));
+                }
+                for (int j = n; j < ldy; ++j) CHECK(got[i * ldy + j] == kBf16Sentinel);
+            }
+            for (size_t i = m * ldy; i < got.size(); ++i) CHECK(got[i] == kBf16Sentinel);
+        }
+    }
+}
+
 // Hash against the committed token stream, independently of the device's rolling offsets.
 void ple_ids(const KernelPlugin& plugin, hipStream_t stream)
 {
@@ -627,6 +678,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2 || argc == 3);
     const bool silu_bench = argc == 3 && std::strcmp(argv[2], "--silu-bench") == 0;
     const bool silu_check = argc == 3 && std::strcmp(argv[2], "--silu-check") == 0;
+    const bool draft_check = argc == 3 && std::strcmp(argv[2], "--draft-check") == 0;
     const bool ple_check = argc == 3 && std::strcmp(argv[2], "--ple-check") == 0;
     int count = 0, device = -1;
     if (hipGetDeviceCount(&count) == hipSuccess) {
@@ -640,12 +692,17 @@ int main(int argc, char** argv)
     hipcheck(hipSetDevice(device), "select gfx90a");
     KernelPlugin plugin;
     plugin.open_or_throw(argv[1]);
-    if (ple_check) {
+    if (ple_check || draft_check) {
         for (int i = device; i < count; ++i) {
             hipDeviceProp_t prop{};
             hipcheck(hipGetDeviceProperties(&prop, i), "device props");
             if (std::strncmp(prop.gcnArchName, "gfx90a", 6) != 0) continue;
-            hipcheck(hipSetDevice(i), "select PLE device");
+            hipcheck(hipSetDevice(i), "select device");
+            if (draft_check) {
+                draft_i8(plugin, nullptr);
+                std::printf("gfx90a device %d grouped INT8 projections match scalar results\n", i);
+                continue;
+            }
             ple_ids(plugin, nullptr);
             std::printf("gfx90a device %d PLE hashes and rolling state match committed history\n", i);
         }
@@ -673,6 +730,7 @@ int main(int argc, char** argv)
         return 0;
     }
     ple_ids(plugin, stream);
+    draft_i8(plugin, stream);
     std::ofstream file;
     std::ofstream* exact = nullptr;
     if (argc == 3) {
