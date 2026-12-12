@@ -281,6 +281,17 @@ void dense(const KernelPlugin& plugin, hipStream_t stream, int m, int n, int k,
     for (size_t i = (size_t)m * ldy; i < got.size(); ++i) CHECK(got[i] == sentinel);
 }
 
+void skinny_projections(const KernelPlugin& plugin, hipStream_t stream)
+{
+    // Partial N tiles, pitched A and Y, a lone half-strip and longer K tails.
+    for (int m : { 5, 8 }) {
+        for (int k : { 8, 72, 128, 2048 }) {
+            dense<float>(plugin, stream, m, 517, k, true);
+            dense<uint16_t>(plugin, stream, m, 517, k, true);
+        }
+    }
+}
+
 template <typename T = uint16_t>
 void packed_dense(const KernelPlugin& plugin, hipStream_t stream, int n, int k, int split,
                   int chains, bool nt, bool banked, int column_step = 1)
@@ -707,8 +718,12 @@ int main(int argc, char** argv)
             if (std::strncmp(prop.gcnArchName, "gfx90a", 6) != 0) continue;
             hipcheck(hipSetDevice(i), "select device");
             if (draft_check) {
-                draft_i8(plugin, nullptr);
-                std::printf("gfx90a device %d grouped INT8 projections match scalar results\n", i);
+                hipStream_t stream = nullptr;
+                hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+                draft_i8(plugin, stream);
+                skinny_projections(plugin, stream);
+                hipcheck(hipStreamDestroy(stream), "destroy stream");
+                std::printf("gfx90a device %d INT8 and BF16 projections passed\n", i);
                 continue;
             }
             ple_ids(plugin, nullptr);
@@ -739,6 +754,7 @@ int main(int argc, char** argv)
     }
     ple_ids(plugin, stream);
     draft_i8(plugin, stream);
+    skinny_projections(plugin, stream);
     std::ofstream file;
     std::ofstream* exact = nullptr;
     if (argc == 3) {
