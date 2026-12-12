@@ -7,6 +7,7 @@
 #include "plugin_loader.h"
 #include <algorithm>
 #ifdef RAD_TEST_CDNA2_DRAFT
+#include "rad_sample.h"
 #include <barrier>
 #include <thread>
 #endif
@@ -359,6 +360,45 @@ void draft_rank(int rank, DraftRows k, std::barrier<>& gate) {
     hipcheck(hipStreamDestroy(stream));
 }
 
+// Simulate gathered TP2 rows, including empty shards and an all-padding row.
+// The sampler also sends top_k > 1 and already-greedy rows through the same grid.
+void sample_merge(Fn launch) {
+    constexpr int M = 5, words = sizeof(RadSampleParams) / sizeof(int32_t);
+    std::vector<RadSampleParams> params(M);
+    for (auto& p : params) p.top_k = 1;
+    params[3].top_k = 2;
+    params[4].flags = RAD_SP_GREEDY;
+    Device<RadSampleParams> dp(params);
+    for (int c : {1, 2, 17, 1023, 1024}) {
+        const int n = 2 * c;
+        std::vector<int32_t> pairs(M * n * 2, -1);
+        auto add = [&](int row, int slot, int id, float score) {
+            const int j = 2 * (row * n + slot);
+            pairs[j] = id;
+            std::memcpy(&pairs[j + 1], &score, sizeof(score));
+        };
+        add(0, 0, 17, 0.5f);
+        add(0, c, 3, 0.5f);
+        add(1, c, 9, -INFINITY);
+        add(3, 0, 7, 0.25f);
+        add(3, c, 12, 1.0f);
+        add(4, 0, 6, 1.0f);
+        Device<int32_t> dg(pairs), di(std::vector<int32_t>(M * c, -2));
+        Device<float> dv(std::vector<float>(M * c, 9.f));
+        check(rad_devtest::launch(launch,
+            {t(dg.p, RAD_I32, {M, 2 * n}), t(dp.p, RAD_I32, {M, words}),
+             t(di.p, RAD_I32, {M, c}), t(dv.p, RAD_F32, {M, c})},
+            {pi("M", M), pi("n_cand", c)}, nullptr) == RAD_OK, "sample merge launch");
+        const auto ids = di.get();
+        const auto values = dv.get();
+        for (int i = 0; i < M * c; ++i) {
+            const int id = i == 0 ? 3 : i == c ? 9 : i == 3*c ? 12 : c > 1 && i == 3*c+1 ? 7 : -1;
+            const float value = id == 3 ? 0.5f : id == 12 ? 1.f : id == 7 ? 0.25f : -INFINITY;
+            check(ids[i] == id && values[i] == value, "sample merge candidate or padding");
+        }
+    }
+}
+
 int cdna2_tp2(char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count != 2) return 77;
@@ -384,6 +424,7 @@ int cdna2_tp2(char** argv) {
             markov(walk_f32, r, true);
         }
         near_tie(walk, walk_f32);
+        sample_merge(gen.row_or_throw("sample_merge_topk_f32", "sample_merge_topk", true)->launch);
     }
 
     DraftRows rows{*cdna.row_or_throw("logits_gemm_bf16", "logits_gemm", true),
