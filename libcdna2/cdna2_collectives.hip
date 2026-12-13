@@ -1,7 +1,8 @@
 /* Exact TP collectives for CDNA2. Ranks publish to uncached peer-visible VRAM or coherent
  * host buffers and read the inputs in rank order. Qualified MI250 TP2 and TP4 groups alternate
  * two VRAM buffers and only wait once per launch.
- * Each block owns the same elements across launches, including shorter batches. Tickets
+ * Buffered blocks keep the same elements across launches, including shorter batches.
+ * Single-buffer groups wait for all peer reads before reusing the staging area. Tickets
  * live on the device, so replaying a captured step advances them as usual. */
 #include "cdna_args.h"
 #include "cdna_common.h"
@@ -410,6 +411,57 @@ tp2_reduce_registers(Peers peers, int rank, const uint16_t* x, uint16_t* y, int 
     }
 }
 
+// A single-buffer group exchanges both ready and done. Each half-wave
+// owns one 256-element stripe, matching the scalar and fused HC kernels.
+// Only the staging array requires 16-byte alignment. Either peer can pass
+// a BF16-offset source or destination.
+__global__ void __launch_bounds__(kWave)
+tp2_reduce_single(Peers peers, int rank, const uint16_t* x, uint16_t* y, unsigned vectors)
+{
+    using Vec = uint16_t __attribute__((ext_vector_type(kTp2VecElems)));
+    constexpr unsigned lanes = kThreads / kTp2VecElems;
+    const unsigned stride = gridDim.x * kWave;
+    const unsigned stripe = blockIdx.x + (threadIdx.x / lanes) * gridDim.x;
+    const unsigned first = stripe * lanes + threadIdx.x % lanes;
+    auto* local = static_cast<Vec*>(peers.rank[rank].staging);
+    const auto* peer = static_cast<const Vec*>(peers.rank[1 - rank].staging);
+
+#pragma unroll 4
+    for (unsigned i = first; i < vectors; i += stride) {
+        Vec v;
+        __builtin_memcpy(&v, x + i * kTp2VecElems, sizeof(v));
+        local[i] = v;
+    }
+    exchange(peers, rank, 2, false);
+
+    // Batch the peer reads before writing any of their results.
+    for (unsigned base = first; base < vectors; base += stride * kTp2Vectors) {
+        Vec mine[kTp2Vectors], remote[kTp2Vectors];
+#pragma unroll
+        for (int t = 0; t < kTp2Vectors; ++t) {
+            const unsigned i = base + t * stride;
+            if (i < vectors) {
+                remote[t] = peer[i];
+                __builtin_memcpy(&mine[t], x + i * kTp2VecElems, sizeof(Vec));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kTp2Vectors; ++t) {
+            const unsigned i = base + t * stride;
+            if (i < vectors) {
+                const Vec a = rank == 0 ? mine[t] : remote[t];
+                const Vec b = rank == 0 ? remote[t] : mine[t];
+                Vec result;
+#pragma unroll
+                for (int j = 0; j < kTp2VecElems; ++j)
+                    result[j] = f32_to_bf16_nb((0.0f + bf16_to_f32(a[j])) + bf16_to_f32(b[j]));
+                __builtin_memcpy(y + i * kTp2VecElems, &result, sizeof(Vec));
+            }
+        }
+    }
+    exchange(peers, rank, 2, true);
+}
+
 template <typename T, bool Reduce, int BufferedRanks = 0>
 __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
                            int64_t n, int64_t row, int64_t x_pitch, int64_t y_pitch,
@@ -432,7 +484,8 @@ __global__ void collective(Peers peers, int rank, int world, const T* x, T* y,
     }
     T* stage = static_cast<T*>(peers.rank[rank].staging) + stage_off;
     const int64_t first = blockIdx.x * kThreads + threadIdx.x;
-    constexpr int stride = (Reduce && BufferedRanks == 2 ? kTp2ReduceBlocks : kBlocks) * kThreads;
+    const int stride = !BufferedRanks ? gridDim.x * kThreads :
+                       (Reduce && BufferedRanks == 2 ? kTp2ReduceBlocks : kBlocks) * kThreads;
     for (int64_t i = first; i < n; i += stride)
         stage[i] = x[Reduce ? i : (i / row) * x_pitch + i % row];
     if constexpr (BufferedRanks) {
@@ -556,7 +609,8 @@ __device__ __forceinline__ void hc_collective_body(const Peers& peers, int rank,
     auto* stage = static_cast<uint16_t*>(peers.rank[rank].staging) + stage_off;
     const int64_t count = (int64_t)h.rows * h.cols;
     const int64_t first = blockIdx.x * kThreads + threadIdx.x;
-    constexpr int stride = (BufferedRanks == 2 ? kTp2ReduceBlocks : kBlocks) * kThreads;
+    const int stride = !BufferedRanks ? gridDim.x * kThreads :
+                       (BufferedRanks == 2 ? kTp2ReduceBlocks : kBlocks) * kThreads;
     for (int64_t i = first; i < count; i += stride) {
         const int row = i / h.cols;
         const int col = i % h.cols;
@@ -651,6 +705,9 @@ struct Group {
                                  bytes >= kMinTwoShotBytes && cdna2_variant_enabled(Cdna2Variant::TwoShot);
             scalar_local_flags_available = double_buffered && element_bytes == 2 &&
                 bytes >= kLocalHcCols * sizeof(uint16_t) && cdna2_variant_enabled(Cdna2Variant::HcScalarLocalFlag);
+        } else if (joined == world && !host && world == 2 && element_bytes == sizeof(uint16_t)) {
+            static const int enabled = hc_limit("RADIANCE_CDNA2_TP2_SINGLE_AR", 1, 0);
+            tp2_single = enabled && mi250_double_buffered(devices, world);
         }
         cv.notify_all();
         if (wait_for(lock, joined) != RAD_OK) return status;
@@ -754,7 +811,14 @@ struct Group {
 
     dim3 grid(int64_t n) const
     {
-        const int blocks = buffered_tp2_bf16() ? kTp2ReduceBlocks : kBlocks;
+        int blocks = buffered_tp2_bf16() ? kTp2ReduceBlocks : kBlocks;
+        if (tp2_single && n % kTp2VecElems == 0) {
+            // Bound fence traffic on short messages. Both ranks use the same
+            // grid even if only one fuses HC. Every block waits for its peer's
+            // done ticket, so all reads have retired before changing the grid.
+            constexpr int tile = kWave * kTp2VecElems * kTp2SmallVectors;
+            blocks = std::clamp<int64_t>((n + tile - 1) / tile, kTp2ReduceBlocks, kBlocks);
+        }
         return dim3((unsigned)std::min<int64_t>(blocks, (n + kThreads - 1) / kThreads));
     }
 
@@ -775,6 +839,7 @@ struct Group {
     Peers two_shot_peers{};
     HcLocalPeers local_hc_peers{};
     const size_t element_bytes;
+    bool tp2_single = false;
     bool double_buffered = false;
     bool two_shot_available = false;
     bool scalar_local_flags_available = false;
@@ -822,7 +887,7 @@ int init(const RadParam* p, int n_p, int rank, int world, void** out, bool host,
     int device = -1;
     if (hipGetDevice(&device) != hipSuccess) return RAD_E_DEVICE;
     const size_t bytes = (size_t)n * size;
-    // Blocks must own the same byte ranges across launches sharing a mailbox and slots.
+    // Both ranks must derive identical stripe assignments from the shared group and length.
     const GroupKey key{rad_param_geti(p, n_p, "tp_group", 0), world, host, bytes, size};
     try {
         std::shared_ptr<Group> group;
@@ -863,6 +928,12 @@ int launch(const RadArgs* a, RadStream stream, const RadTensor& x, const RadTens
         return CDNA_NO(RAD_E_ALIGN);
     const dim3 grid = group.grid(n);
     if constexpr (Reduce) {
+        if (group.tp2_single && n % kTp2VecElems == 0) {
+            CDNA_KLAUNCH(tp2_reduce_single, grid, dim3(kWave), (hipStream_t)stream, group.peers,
+                         a->rank, static_cast<const uint16_t*>(x.data), static_cast<uint16_t*>(y.data),
+                         (unsigned)(n / kTp2VecElems));
+            return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
+        }
         if (group.register_ar(n, x.data, y.data)) {
             // Size the register tile for one wave, then add waves to overlap
             // more peer loads. Separate launch bounds keep the common small

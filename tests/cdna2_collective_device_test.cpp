@@ -172,25 +172,23 @@ struct HcCase {
     bool shared = false;
     int offset = 0;
     bool mixed_top_k = false;
+    bool mixed_pitch = false;
 };
 
-// Compare aligned and mixed-width buffered TP2 reductions with an all-scalar
+// Compare aligned and mixed-width TP2 reductions with an all-scalar
 // peer reference. Use the same device arithmetic for NaNs and signed zeros.
+template <size_t N>
 void check_ar_stripes(int rank, hipStream_t queue, const RadKernelInfo& reduce,
-                      std::barrier<>& ranks) {
-    constexpr std::array lengths{
-        8, 264, 16376, 16384, 16392, 32768, 65528, 65536, 65544, 98296, 98304, 98312,
-        131064, 131072, 131080, 196600, 196608, 196616, 245752, 245760, 245768, 262144,
-        294904, 294912, 294920, 393216, 786424, 786432, 786440, 2056, 32768,
-    };
+                      std::barrier<>& ranks, const std::array<int, N>& lengths) {
     constexpr uint16_t terms[][2] = {
         {0x8000, 0x8000}, {0x0000, 0x8000}, {0x7f80, 0xff80}, {0x7f80, 0x3f80},
         {0x7fc3, 0x3f80}, {0x3f80, 0xffa1}, {0x3f80, 0x3b80}, {0x3f81, 0x3b80},
+        {0x7f83, 0xffa1}, {0xffc0, 0x7fc1},
     };
     // Leave room for a one-element offset without misaligning the next input.
-    std::array<size_t, lengths.size() + 1> offsets{};
-    for (size_t i = 0; i < lengths.size(); ++i) offsets[i + 1] = offsets[i] + lengths[i] + 8;
-    const int capacity = *std::max_element(lengths.begin(), lengths.end());
+    std::array<size_t, N + 1> offsets{};
+    for (size_t i = 0; i < lengths.size(); ++i) offsets[i + 1] = offsets[i] + ((lengths[i] + 8) & ~7);
+    const int capacity = *std::max_element(lengths.begin(), lengths.end()) + 8;
     const RadParam params[] = {RAD_INT("world_size", 2), RAD_INT("numel", capacity),
                                RAD_STR("dtype", "bf16"), RAD_INT("exact", 1), RAD_INT("tp_group", 3)};
     RadArgs ar{};
@@ -201,7 +199,7 @@ void check_ar_stripes(int rank, hipStream_t queue, const RadKernelInfo& reduce,
     ar.n_t = 1;
     CHECK(reduce.init(ar.p, ar.n_p, rank, 2, &ar.instance) == RAD_OK);
     const auto start = [&](size_t step) {
-        // Alternate which peer uses the scalar path on the last two steps.
+        // Alternate which peer is misaligned on the last two steps.
         return offsets[step] + (step + 2 >= lengths.size() && int(step % 2) == rank);
     };
     std::vector<uint16_t> x(offsets.back(), 0x449a);
@@ -211,8 +209,12 @@ void check_ar_stripes(int rank, hipStream_t queue, const RadKernelInfo& reduce,
     ranks.arrive_and_wait();
     hipcheck(hipStreamBeginCapture(queue, hipStreamCaptureModeThreadLocal), "capture TP2 stripes");
     for (size_t step = 0; step < lengths.size(); ++step) {
-        for (uint16_t* p : {inout.p + start(step), scalar.p + offsets[step] + 1}) {
-            const RadTensor t = tens(p, RAD_BF16, {lengths[step]});
+        for (bool reference : {false, true}) {
+            // A non-vector length forces the reference to use scalar transfers
+            // even when the group permits unaligned vector inputs.
+            const int n = lengths[step] + (reference && lengths[step] % 8 == 0);
+            uint16_t* p = reference ? scalar.p + offsets[step] + 1 : inout.p + start(step);
+            const RadTensor t = tens(p, RAD_BF16, {n});
             ar.t = &t;
             CHECK(reduce.launch(&ar, queue) == RAD_OK);
         }
@@ -232,6 +234,9 @@ void check_ar_stripes(int rank, hipStream_t queue, const RadKernelInfo& reduce,
         const size_t bytes = x.size() * sizeof(x[0]);
         hipcheck(hipMemcpyAsync(inout.p, x.data(), bytes, hipMemcpyHostToDevice, queue));
         hipcheck(hipMemcpyAsync(scalar.p, ref.data(), bytes, hipMemcpyHostToDevice, queue));
+        hipcheck(hipStreamSynchronize(queue), "finish TP2 inputs");
+        ranks.arrive_and_wait();
+        if (rank == pass % 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         hipcheck(hipGraphLaunch(exec, queue), "replay TP2 stripes");
         hipcheck(hipStreamSynchronize(queue), "finish TP2 stripes");
         const auto got = inout.get();
@@ -246,7 +251,8 @@ void check_ar_stripes(int rank, hipStream_t queue, const RadKernelInfo& reduce,
     reduce.fini(ar.instance);
 }
 
-void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>& ranks) {
+void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>& ranks,
+                   int capacity_rows) {
     constexpr int n = 2048, hc = 4, top_k = 8, max_rows = 64;
     constexpr int max_slots = max_rows * top_k;
     constexpr std::array cases{
@@ -275,12 +281,16 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
         HcCase{64, HcInput::Partial, false},
         HcCase{1, HcInput::Partial, true},
         HcCase{64, HcInput::Partial, true},
+        HcCase{33, HcInput::Partial, false, false, 0, false, true},
         HcCase{1, HcInput::Partial, false},
         HcCase{1, HcInput::GatherF32, true, false, 1},
         HcCase{1, HcInput::GatherBf16, false, true, 0, true},
     };
     constexpr int xld = n + 3, hld = hc * n + 5, ild = hc + 1, eld = n + 7;
-    const auto x_pitch = [&](size_t step) { return cases[step].pitched_y ? xld : n; };
+    const auto x_pitch = [&](size_t step) {
+        // Have rank 1 fuse a pitched write while rank 0 reduces a flat vector.
+        return cases[step].pitched_y || (cases[step].mixed_pitch && world == 2 && rank == 1) ? xld : n;
+    };
     const bool allow_mixed_top_k = world == 2 || !cdna2_variant_enabled(Cdna2Variant::TwoShot);
     const auto gather_top_k = [&](const HcCase& test) {
         // The extra slot sends one rank through standalone gather and ordinary all-reduce.
@@ -294,12 +304,12 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     hipStream_t queue = nullptr;
     hipcheck(hipStreamCreateWithFlags(&queue, hipStreamNonBlocking), "create HC stream");
 
-    const RadParam reduce_p[] = {RAD_INT("world_size", world), RAD_INT("numel", max_rows * n),
+    const RadParam reduce_p[] = {RAD_INT("world_size", world), RAD_INT("numel", capacity_rows * n),
                                  RAD_STR("dtype", "bf16"), RAD_INT("exact", 1), RAD_INT("tp_group", 2)};
-    const RadParam hc_p[] = {RAD_INT("M", max_rows), RAD_INT("n", n), RAD_INT("hc", hc),
+    const RadParam hc_p[] = {RAD_INT("M", capacity_rows), RAD_INT("n", n), RAD_INT("hc", hc),
                              RAD_INT("world_size", world), RAD_STR("dtype", "bf16"), RAD_INT("wire", 0),
                              RAD_INT("tp_group", 2)};
-    const RadParam gather_p[] = {RAD_INT("top_k", top_k), RAD_INT("M", max_rows), RAD_INT("n", n),
+    const RadParam gather_p[] = {RAD_INT("top_k", top_k), RAD_INT("M", capacity_rows), RAD_INT("n", n),
                                  RAD_INT("hc", hc), RAD_INT("world_size", world),
                                  RAD_STR("dtype", "bf16"), RAD_INT("wire", 0), RAD_INT("tp_group", 2),
                                  RAD_STR("act", "sigmoid")};
@@ -318,7 +328,20 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     CHECK(k.reduce_write.init(a.p, a.n_p, rank, world, &a.instance) == RAD_OK);
     CHECK(k.gather_reduce_write.init(ag.p, ag.n_p, rank, world, &ag.instance) == RAD_OK);
 
-    if (world == 2) check_ar_stripes(rank, queue, k.reduce, ranks);
+    if (world == 2 && capacity_rows == max_rows) {
+        constexpr std::array buffered{
+            8, 264, 16376, 16384, 16392, 32768, 65528, 65536, 65544, 98296, 98304, 98312,
+            131064, 131072, 131080, 196600, 196608, 196616, 245752, 245760, 245768, 262144,
+            294904, 294912, 294920, 393216, 786424, 786432, 786440, 2056, 32768,
+        };
+        // Vary the grid and the late rank while reusing one 8 MiB slot.
+        constexpr std::array prefill{
+            4194296, 8, 2048, 8192, 32760, 32768, 32776, 262136, 262144, 262152,
+            1048568, 1048576, 1048584, 4194295, 2056, 4194296,
+        };
+        check_ar_stripes(rank, queue, k.reduce, ranks, buffered);
+        check_ar_stripes(rank, queue, k.reduce, ranks, prefill);
+    }
 
     std::vector<uint16_t> x(cases.size() * xstep, padding), y(cases.size() * ystep);
     std::vector<uint16_t> h(cases.size() * hstep), inj(cases.size() * istep);
@@ -338,9 +361,10 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
     const Device<uint16_t> dx(x), dy(y), dh(h), ref_h(h), di(inj), de(experts), ds(shared), dg(gates),
                            dbw(bweights);
     const Device<float> dfw(fweights);
-    const Device<int32_t> dout(order), scratch(std::vector<int32_t>(2 * max_slots));
+    const int scratch_slots = capacity_rows * top_k;
+    const Device<int32_t> dout(order), scratch(std::vector<int32_t>(2 * scratch_slots));
     ag.scratch = scratch.p;
-    ag.scratch_bytes = max_slots * sizeof(int32_t);
+    ag.scratch_bytes = scratch_slots * sizeof(int32_t);
     CHECK(k.gather_reduce_write.scratch(&ag) == ag.scratch_bytes);
 
     hipGraph_t graph = nullptr;
@@ -394,7 +418,7 @@ void check_hc_rank(int rank, int device, int world, HcKernels k, std::barrier<>&
             gt[5] = yr;
             RadArgs base = fused;
             base.n_t = 6;
-            base.scratch = scratch.p + max_slots;
+            base.scratch = scratch.p + scratch_slots;
             base.scratch_bytes = ag.scratch_bytes;
             CHECK(k.gather.launch(&base, queue) == RAD_OK);
         }
@@ -471,8 +495,13 @@ void check_hc(const KernelPlugin& plugin, const std::vector<int>& devices, bool 
     const int world = devices.size();
     std::barrier gate(world);
     std::vector<std::thread> threads;
-    for (int rank = 0; rank < world; ++rank)
-        threads.emplace_back(check_hc_rank, rank, devices[rank], world, k, std::ref(gate));
+    for (int rank = 0; rank < world; ++rank) {
+        threads.emplace_back([&, rank] {
+            check_hc_rank(rank, devices[rank], world, k, gate, 64);
+            // The same small steps use single buffering with a prefill-sized group.
+            if (world == 2) check_hc_rank(rank, devices[rank], world, k, gate, 2048);
+        });
+    }
     for (auto& t : threads) t.join();
     std::printf("TP%d fused HC writes matched the unfused HIP Graph replay bit for bit\n", world);
 }
