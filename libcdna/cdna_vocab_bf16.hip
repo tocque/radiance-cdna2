@@ -167,7 +167,7 @@ __device__ __forceinline__ uint2 loadc8(const uint8_t* p)
  * applies the block scale in f32, and runs the f16 MFMA against the activation widened to f16.
  * Each lane reads 8 elements (16 bytes) of its row for 4 bf16 / 2 f16 MFMA steps, a permutation of
  * K within the stage that A and B share. */
-template <int BM, bool YF32, bool WQ, int ALU>
+template <int BM, bool YF32, bool WQ, int ALU, bool GdnQkvz = false>
 __global__ void __launch_bounds__(kBlockThreads)
 gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, HeadQ h,
                  void* __restrict__ y, int M, int N, int K, int a_ld, int y_ld)
@@ -187,8 +187,18 @@ gemm_mfma_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ b,
     const int lane = tid & (kWave - 1);
     const int wid  = tid / kWave;
     const int r    = lane & 15, g = lane >> 4;
-    const int m0   = (int)blockIdx.y * BM;
-    const int n0   = (int)blockIdx.x * BN;
+    int bm = blockIdx.y, bn = blockIdx.x;
+    if constexpr (GdnQkvz) {
+        // Reuse a weight tile across nearby token tiles. Traverse each
+        // band column first, including a possibly shorter final band.
+        constexpr int band = 8;
+        const int first = bm / band * band;
+        const int count = min((int)gridDim.y - first, band);
+        const int linear = bn + (bm - first) * gridDim.x;
+        bm = first + linear % count;
+        bn = linear / count;
+    }
+    const int m0 = bm * BM, n0 = bn * BN;
     if (WQ && !ALU) cdna_e4m3_f16_init(sTbl, tid, kBlockThreads);
     const uint16_t* const tbl = (WQ && !ALU) ? sTbl : (const uint16_t*)nullptr;
     if (WQ) hq_resolve_dev(h);
@@ -553,6 +563,14 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
     if constexpr (!YF32) {
+        // Qwen4 TP2 GDN QKVZ. Four or more 128-row tiles amortize the
+        // larger block. Preserve the original MFMA and K reduction order.
+        if (!wq && N == 6144 && K == 2048 && M > 384) {
+            const dim3 grid(N / 128, (M + 127) / 128);
+            CDNA_KLAUNCH(CDNA_KNAME((gemm_mfma_kernel<128, false, false, 0, true>)),
+                         grid, dim3(kBlockThreads), s, x, w, h, y, M, N, K, x_ld, y_ld);
+            return hipGetLastError() == hipSuccess ? 0 : -4;
+        }
         if (!wq && cdna2_gdn_ab(M, N, K)) {
             CDNA_KLAUNCH(gdn_ab_mfma, dim3(N / 16, (M + 15) / 16), dim3(kWave),
                          s, x, w, static_cast<uint16_t*>(y), M, K, x_ld, y_ld);

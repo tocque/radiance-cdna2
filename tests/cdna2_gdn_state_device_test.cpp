@@ -410,11 +410,11 @@ void prefill_pieces(const KernelPlugin& plugin, int rank)
     hipcheck(hipStreamDestroy(stream), "destroy prefill stream");
 }
 
-// Embed a/b into a wider GEMM so the reference takes the original reduction
+// Embed a/b and QKVZ into wider GEMMs so the reference takes the original reduction
 // (row split up to 16, then the LDS-tiled 128-column MFMA). Both keep their pitches.
-void input_gates(const KernelPlugin& plugin, int rank)
+void input_projections(const KernelPlugin& plugin, int rank)
 {
-    constexpr int k = 2048, n = 2 * heads, lda = k + 8, ldy = n + 8;
+    constexpr int k = 2048, lda = k + 8, qkvz = channels + value;
     constexpr uint16_t guard = 0x7fc0;
     std::mt19937 rng(89142 + rank);
     auto bf16 = [&](size_t count) {
@@ -422,12 +422,11 @@ void input_gates(const KernelPlugin& plugin, int rank)
         for (auto& x : v) x = rad_f32_to_bf16(float(int(rng() % 65535) - 32767) / 32768.0f);
         return v;
     };
-    const Device<uint16_t> w(bf16(1024 * k));
+    const Device<uint16_t> w(bf16((qkvz + 128) * k));
     hipStream_t stream{};
     hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "projection stream");
-    for (int m : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 129,
-                  512, 4095, 4096, 4097, 6655, 6656, 6657, 8192}) {
-        const int width = m <= 16 ? 112 : 1024;
+    auto test = [&](int m, int n, int width) {
+        const int ldy = n + 8;
         const auto project = plugin.row_or_throw(m <= 16 ? "gemm_nt_bf16_m16" : "gemm_nt_bf16_tiled")->launch;
         const Device<uint16_t> a(bf16(m * lda));
         const Device<uint16_t> out(std::vector<uint16_t>(m * ldy + 16, guard));
@@ -443,27 +442,33 @@ void input_gates(const KernelPlugin& plugin, int rank)
             args.rank = rank; args.world_size = 2;
             args.t = t; args.n_t = std::size(t);
             args.p = p; args.n_p = std::size(p);
-            check(project(&args, stream) == RAD_OK, "a/b projection");
+            check(project(&args, stream) == RAD_OK, "input projection");
         };
         issue(width, ref.p, width);
         hipGraph_t graph{};
         hipGraphExec_t exec{};
-        hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture a/b");
+        hipcheck(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture projection");
         issue(n, out.p, ldy);
-        hipcheck(hipStreamEndCapture(stream, &graph), "end capture a/b");
-        hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate a/b");
-        hipcheck(hipGraphLaunch(exec, stream), "replay a/b");
-        hipcheck(hipStreamSynchronize(stream), "finish a/b");
-        hipcheck(hipGraphExecDestroy(exec), "destroy a/b instance");
-        hipcheck(hipGraphDestroy(graph), "destroy a/b graph");
+        hipcheck(hipStreamEndCapture(stream, &graph), "end capture projection");
+        hipcheck(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate projection");
+        hipcheck(hipGraphLaunch(exec, stream), "replay projection");
+        hipcheck(hipStreamSynchronize(stream), "finish projection");
+        hipcheck(hipGraphExecDestroy(exec), "destroy projection instance");
+        hipcheck(hipGraphDestroy(graph), "destroy projection graph");
         const auto actual = out.get(), expected = ref.get();
         for (int i = 0; i < m; ++i) {
             check(std::equal(actual.begin() + i * ldy, actual.begin() + i * ldy + n,
-                             expected.begin() + i * width), "a/b reduction order");
-            for (int j = n; j < ldy; ++j) check(actual[i * ldy + j] == guard, "a/b pitch guard");
+                             expected.begin() + i * width), "projection reduction order");
+            for (int j = n; j < ldy; ++j) check(actual[i * ldy + j] == guard, "projection pitch guard");
         }
-        for (size_t i = m * ldy; i < actual.size(); ++i) check(actual[i] == guard, "a/b tail guard");
-    }
+        for (size_t i = m * ldy; i < actual.size(); ++i) check(actual[i] == guard, "projection tail guard");
+    };
+    for (int m : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+                  512, 4095, 4096, 4097, 6655, 6656, 6657, 8192})
+        test(m, 2 * heads, m <= 16 ? 112 : 1024);
+    // The adjacent row counts cover the tile change, full bands and tail bands.
+    for (int m : {384, 385, 512, 513, 1024, 1025, 2048, 2049})
+        test(m, qkvz, qkvz + 128);
     hipcheck(hipStreamDestroy(stream), "destroy projection stream");
 }
 
@@ -486,7 +491,7 @@ int main(int argc, char** argv)
     for (int rank = 0; rank < 2; ++rank) {
         hipcheck(hipSetDevice(rank), "select GDN device");
         prefill_pieces(plugin, rank);
-        input_gates(plugin, rank);
+        input_projections(plugin, rank);
         run(plugin, rank, 1, 1, Mode::Prefetch);
         for (int rows : {16, 17}) {
             run(plugin, rank, rows, 1, Mode::Direct);
