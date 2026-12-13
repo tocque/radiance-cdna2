@@ -21,6 +21,7 @@
 
 #include "rad_linear.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -94,15 +95,34 @@ struct AttnGatedQ {
      * the two agree on the keys, not on the last bit of the sum. Off: the rounded bound, which the
      * core's key holds. */
     bool        qsa_exact_host = false;
-    /* Query rows per sparse attention launch, a scratch budget. The decode kernel's split-KV
-     * partials are sized at declare from `max_seqs` and `q_len`, so issuing more rows than
-     * `max_seqs` means declaring a larger value, which grows the scratch arena (the maximum over
-     * ops) by `rows * q_len_band * n_head * (head_dim + 2) * 4` bytes: about 32 MiB at 256 rows on
-     * this model, 63 MiB at 512, 253 MiB at 2048. With max_seqs alone, `--max-num-seqs 4` would
-     * split a 2048-token prefill chunk into 512 launches per layer; 256 makes it 8, past which
-     * launch cost no longer matters. */
+    /* Usual sparse launch size. Other backends can size split-KV scratch in
+     * proportion to this bound, so retain it unless the backend caps scratch. */
     static constexpr int64_t kQsaRows = 256;
     int64_t qsa_rows() const { return g.max_seqs > kQsaRows ? g.max_seqs : kQsaRows; }
+    int64_t qsa_max_tok = 0;  /* fixed across sizing declares */
+    int64_t qsa_batch_rows = 0;
+    void qsa_set_batch(RadBuilder* b) {
+        qsa_batch_rows = qsa_rows();
+        /* CDNA2 caps attention scratch at 16 MiB. Each query remains a
+         * separate sequence in grid.z, with its own table and length. */
+        if (qsa_sel && qsa_sequ && g.act_dtype == RAD_BF16 && g.kv_dtype &&
+            !std::strcmp(g.kv_dtype, "bf16") && rad_op_declared(b, "cdna2_weight_prefetch")) {
+            const char* v = std::getenv("RADIANCE_CDNA2_QSA_BATCH");
+            if (!v || std::strcmp(v, "0"))
+                qsa_batch_rows = std::max(qsa_rows(), std::min<int64_t>(qsa_max_tok, 65535));
+        }
+    }
+    int64_t qsa_launch_rows(int64_t left, bool stream) const {
+        const int64_t width = qsa_rows();
+        /* Resolving a ring can evict another slice's slots. Keep its original
+         * lifetime. Otherwise combine whole slices, including the last partial
+         * one only when choose_splits in cdna_attn_paged already gives it one
+         * split (240 workgroups). Changing the split changes BF16 rounding. */
+        if (stream || qsa_batch_rows <= width || left <= width) return std::min(left, width);
+        if (left > qsa_batch_rows) return qsa_batch_rows / width * width;
+        const int64_t tail = left % width;
+        return tail * g.n_head_kv < 240 ? left - tail : left;
+    }
     /* The gated form takes the whole step in one launch: its band is q_len 1, so partials are only
      * `rows * n_head * (2 * head_dim + 8)` bytes (12.8 MiB for 2048 rows on this model). One
      * 2048-row launch is about 2.16 ms per layer versus 3.0 ms for eight 256-row launches, each
@@ -585,6 +605,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     /* Declared before kv_store, which reads back the resolved `block_size`
      * (rad_block_attn_gated.h). */
+    qsa_set_batch(b);
     op_attn = rad_decl_op(b, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
@@ -592,8 +613,8 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                 RAD_INT("n_head", g.n_head),
                                 RAD_INT("block_size", kv_block > 0 ? kv_block : (int64_t)RAD_KV_BLOCK),
                                 /* The sparse path issues one row per query, so the split-KV
-                                 * scratch is sized for the widest launch (kQsaRows). */
-                                RAD_INT("max_seqs", (qsa_sel && qsa_sequ) ? qsa_rows()
+                                 * scratch is sized for the widest launch. */
+                                RAD_INT("max_seqs", (qsa_sel && qsa_sequ) ? qsa_batch_rows
                                                                           : g.max_seqs),
                                 RAD_INT("max_ctx", g.max_ctx),
                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
@@ -1146,10 +1167,9 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         brow_slice(w.attn.cs(), off, rows, qw / w.attn.cg()));
         }
     } else if (sparse) {
-        const int64_t chunk = qsa_rows();
         const int64_t qw = g.q_dim();
-        for (int64_t off = 0; off < T; off += chunk) {
-            const int64_t rows = (T - off) < chunk ? (T - off) : chunk;
+        for (int64_t off = 0; off < T;) {
+            const int64_t rows = qsa_launch_rows(T - off, kvb && kvb->stream);
             resolve_sel(off, rows);
             RAD_ISSUE_N(c, op_attn, 1,
                         brow_slice(w.q, off, rows, qw),
@@ -1157,6 +1177,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         sel_rows(off, rows), sequ_rows(off, rows),
                         RAD_NONE, RAD_NONE, RAD_NONE,
                         brow_slice(w.attn.x, off, rows, qw));
+            off += rows;
         }
     } else {
         /* Below qsa_exact_to the dense path reads block ids straight from the table and never

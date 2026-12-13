@@ -178,11 +178,12 @@ void check_prefill_draw(const KernelPlugin& dev, int n, int ring, int work,
 struct Step {
     std::vector<int> lengths;
     std::vector<int> accepted;  // including the root, empty to keep all
+    bool hide_first_page = false;  // omit it from attention, still store its K/V
 };
 
 void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, int rank,
          std::vector<int> start, const std::vector<Step>& steps, int n = 128,
-         const char* rope_mode = nullptr)
+         const char* rope_mode = nullptr, int attn_chunk = 0)
 {
     const bool fused = dev.row("qsa_work_bkey_tail_bf16") != nullptr;
     const int pitch = (heads + 1) * n;
@@ -207,7 +208,11 @@ void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, i
     Mirror<int32_t> sel(rows * (topk + 1), -2), count(rows), used(rows), rope(3 * rows);
     Mirror<uint16_t> idx(rows * pitch), stage(work * ratio * n), tail((seqs + 1) * ring * n, poison);
     Mirror<uint16_t> bk(pages * n, poison), kv(pages * ratio * 2 * hd, poison);
-    Mirror<uint16_t> q(rows * gqa * hd), k(rows * hd), v(rows * hd), out(rows * gqa * hd, poison);
+    Mirror<uint16_t> q(rows * gqa * hd), k(rows * hd), v(rows * hd), out((rows + 1) * gqa * hd, poison);
+    Mirror<uint16_t> general((rows + 1) * gqa * hd, poison);
+    Mirror<int32_t> identity(rows + 1);
+    std::iota(identity.h.begin(), identity.h.end(), 0);
+    identity.upload();
     Mirror<float> gain(n), score(rows * width, -11.0f);
     Device<uint8_t> scratch(std::vector<uint8_t>(16 << 20, 0xff));
 
@@ -218,6 +223,8 @@ void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, i
     std::iota(key_map.begin(), key_map.end(), 0);
     std::shuffle(attn_map.begin(), attn_map.end(), index_rng);
     std::shuffle(key_map.begin(), key_map.end(), index_rng);
+    std::vector<int> logical(pages);
+    for (int i = 0; i < pages; ++i) logical[attn_map[i]] = i;
     // Repeat block keys to force ties at the cutoff. Unwritten cache rows are NaNs.
     std::vector<uint16_t> prototypes(13 * n);
     for (auto& e : prototypes) e = sample(index_rng);
@@ -306,10 +313,29 @@ void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, i
         call("kv_store_bf16", "ref_kv_store",
              {k.view(gpu, {rows, hd}), v.view(gpu, {rows, hd}), slot.view(gpu, {rows}), cache},
              {RAD_INT("head_dim", hd), RAD_INT("n_head_kv", 1), RAD_INT("block_size", ratio)});
-        call("attn_paged_bf16_h256_gqa8", "ref_attn_paged",
-             {q.view(gpu, {rows, gqa, hd}), cache, selected, length, {}, {}, {}, out.view(gpu, {rows, gqa, hd})},
-             {RAD_INT("q_len", 1), RAD_INT("max_seqs", rows), RAD_INT("n_head", gqa),
-              RAD_INT("head_dim", hd), RAD_INT("gqa", gqa), RAD_INT("block_size", ratio)});
+        // AttnGatedQ slices the flattened Q and O buffers and the selection together.
+        // Keep a single, unsliced reference call even when a slice splits a sequence.
+        const bool sliced = gpu && attn_chunk > 0;
+        const int chunk = sliced ? attn_chunk : rows;
+        for (int off = 0; off < rows; off += chunk) {
+            const int m = std::min(chunk, rows - off);
+            auto view = [&](Mirror<uint16_t>& x) {
+                return sliced ? x.view(gpu, {m, gqa * hd}, {}, off * gqa * hd)
+                              : x.view(gpu, {rows, gqa, hd});
+            };
+            auto attend = [&](Mirror<uint16_t>& dst, RadTensor offsets) {
+                call("attn_paged_bf16_h256_gqa8", "ref_attn_paged",
+                     {view(q), cache, sel.view(gpu, {m, topk + 1}, {}, off * (topk + 1)),
+                      used.view(gpu, {m}, {}, off), {}, {}, offsets, view(dst)},
+                     {RAD_INT("q_len", 1), RAD_INT("max_seqs", chunk), RAD_INT("n_head", gqa),
+                      RAD_INT("head_dim", hd), RAD_INT("gqa", gqa), RAD_INT("block_size", ratio),
+                      RAD_INT("causal", 1), RAD_INT("window", 0), RAD_INT("max_ctx", 32768)});
+            };
+            attend(out, {});
+            // Identity offsets keep the very same queries, pages and splits but
+            // select the general device kernel for a bitwise comparison.
+            if (gpu) attend(general, identity.view(true, {m + 1}));
+        }
     };
 
     hipGraph_t graph = nullptr;
@@ -323,13 +349,21 @@ void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, i
     for (const auto& step : steps) {
         require(wide == (*std::max_element(step.lengths.begin(), step.lengths.end()) > ring - ratio + 1),
                 "same graph tail path");
+        if (attn_chunk) {
+            std::fprintf(stderr, "QSA rank %d sparse slices", rank);
+            for (int off = 0; off < rows; off += attn_chunk)
+                std::fprintf(stderr, " %d", std::min(attn_chunk, rows - off));
+            std::fprintf(stderr, " hide_first_page=%d\n", int(step.hide_first_page));
+        }
+        bt.h[0] = step.hide_first_page ? -1 : attn_map[0];
+        bt.upload();
         std::fprintf(stderr, "QSA rank %d M%d n%d fused=%d visible", rank, rows, n, int(fused));
         for (int s = 0; s < seqs; ++s) {
             cu.h[s + 1] = cu.h[s] + step.lengths[s];
             std::fprintf(stderr, " %d..%d", start[s] + 1, start[s] + step.lengths[s]);
             for (int t = cu.h[s]; t < cu.h[s + 1]; ++t) {
                 const int p = pos.h[t] = start[s] + t - cu.h[s];
-                slot.h[t] = bt.h[s * width + p / ratio] * ratio + p % ratio;
+                slot.h[t] = attn_map[page_base[s] + p / ratio] * ratio + p % ratio;
                 for (int c = 0; c < 3; ++c) rope.h[c * rows + t] = p + 9 + 13 * c;
             }
         }
@@ -342,6 +376,8 @@ void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, i
         for (auto& e : k.h) e = sample(kv_rng);
         for (auto& e : v.h) e = sample(kv_rng);
         if (rows > 1) std::fill_n(idx.h.end() - pitch, heads * n, 0);  // all ties
+        std::fill(out.h.begin(), out.h.end(), poison);
+        out.upload(); general.upload();
         cu.upload(); pos.upload(); slot.upload(); idx.upload(); q.upload(); k.upload(); v.upload();
         if (rope_mode) rope.upload();
 
@@ -378,14 +414,38 @@ void run(const KernelPlugin& dev, const KernelPlugin& ref, hipStream_t stream, i
         kv.exact("KV cache");
         sel.exact("selection"); count.exact("page count"); used.exact("selected length");
         const auto sc = score.d.get();
-        for (int t = 0; t < rows; ++t) {
-            const int visible = pos.h[t] + 1;
-            require(used.h[t] == std::min(topk, visible / ratio) * ratio + visible % ratio,
-                    "number of visible keys", t);
+        std::vector<int> seen(pages, -1);
+        for (int s = 0; s < seqs; ++s) {
+            const bool hidden = s == 0 && step.hide_first_page;
+            bool varied = false;
+            for (int t = cu.h[s]; t < cu.h[s + 1]; ++t) {
+                const int visible = pos.h[t] + 1;
+                const int live = hidden ? std::max(0, visible - ratio) : visible;
+                const int full = std::min(topk, live / ratio);
+                require(used.h[t] == full * ratio + live % ratio, "number of visible keys", t);
+                require(count.h[t] == full + int(live % ratio != 0), "valid entries", t);
+                const auto* ids = sel.h.data() + t * (topk + 1);
+                for (int i = 0; i < full; ++i) {
+                    const int pg = ids[i];
+                    require(pg >= 0 && pg < pages && seen[pg] != t, "valid unique page", t);
+                    const int b = logical[pg] - page_base[s];
+                    require(b >= int(hidden) && b < visible / ratio, "causal complete page", t);
+                    if (t > cu.h[s] && full == topk && seen[pg] != t - 1) varied = true;
+                    seen[pg] = t;
+                }
+                if (live % ratio)
+                    require(ids[full] == attn_map[page_base[s] + pos.h[t] / ratio], "current tail", t);
+            }
+            // At least one selected page changes membership between queries.
+            if (attn_chunk && start[s] >= 4096 && step.lengths[s] > 1)
+                require(varied, "per-query selection changed", s);
         }
         for (size_t i = 0; i < sc.size(); ++i)
             require(std::abs(sc[i] - score.h[i]) <= 0.005f + 0.002f * std::abs(score.h[i]), "score", int(i));
         const auto result = out.d.get();
+        require(result == general.d.get(), "single-query/general attention bits");
+        require(std::all_of(result.end() - gqa * hd, result.end(), [](uint16_t v) { return v == poison; }),
+                "attention output guard");
         for (int t = 0; t < rows; ++t) {
             double err = 0, norm = 0;
             for (int d = 0; d < gqa * hd; ++d) {
@@ -445,6 +505,18 @@ int main(int argc, char** argv)
         run(dev, ref, stream, rank, {0, 1, 2, 3, 14, 127, 1023, 2047, 2048, 2049,
                                      2050, 2051, 2052, 4095, 4096, 8191}, {decode, decode});
         run(dev, ref, stream, rank, {2046}, {{{65}, {}}});
+        // One long sequence straddles the 256-row boundary. The first rows have
+        // 2047..2052 visible keys, crossing the first actual drop at 2052.
+        run(dev, ref, stream, rank, {2046}, {{{511}, {}}}, 128, nullptr, 256);
+        // Change both the sequence boundaries and the selected pages on replay.
+        // The first four rows are empty only on the first pass. The second pass
+        // must see their stored values. All three partial-tail lengths occur.
+        run(dev, ref, stream, rank, {0, 2046, 4080, 8100},
+            {{{5, 151, 8, 92}, {}, true}, {{3, 1, 7, 245}, {}}}, 128, nullptr, 256);
+        run(dev, ref, stream, rank, {4096}, {{{257}, {}}}, 128, nullptr, 257);
+        run(dev, ref, stream, rank, {4096}, {{{513}, {}}}, 128, nullptr, 512);
+        run(dev, ref, stream, rank, {2047, 2050, 4095, 8191},
+            {{{1, 1, 1, 1}, {}}, {{1, 1, 1, 1}, {}}}, 128, nullptr, 256);
         if (dev.row("qsa_work_bkey_tail_bf16")) {
             // The same evenly partitioned, zero-based sequence spans used by rad-kbench.
             run(dev, ref, stream, rank, {0}, {{{512}, {}}});

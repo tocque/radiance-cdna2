@@ -1694,6 +1694,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * Below the indexer's budget the selection is every visible block, so sparse and dense
              * paths must give identical text; any difference is a defect. */
             if (m.qsaw.qk) {
+                /* attn_paged.max_seqs is fixed across shape probes. Use the
+                 * real step limit even when sizing a smaller arena. */
+                lay.attn.qsa_max_tok  = g_model[rad_build_slot(ctx)].g.max_tok;
                 lay.attn.qsa_sel      = m.qsaw.sel;
                 lay.attn.qsa_nsel     = m.qsaw.nsel;
                 lay.attn.qsa_sequ     = m.qsaw.sequ;
@@ -2193,6 +2196,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;
         m.mtp.mlp.sh_down_first_hi = kPrefetchRows;
         if (m.qsaw.qk) {
+            m.mtp.attn.qsa_max_tok  = g_model[rad_build_slot(ctx)].g.max_tok;
             m.mtp.attn.qsa_sel      = m.qsaw.sel;
             m.mtp.attn.qsa_nsel     = m.qsaw.nsel;
             m.mtp.attn.qsa_sequ     = m.qsaw.sequ;
