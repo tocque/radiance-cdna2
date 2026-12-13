@@ -1,5 +1,5 @@
-/* cdna_gdn_chunk.hip -- the gated delta net's chunked prefill on AMD CDNA1 (gfx908, Instinct MI100,
- * Wave64, MFMA): `gdn_kkt_solve` (the chunk preamble, a triangular inverse) and `gdn_chunk_scan`
+/* cdna_gdn_chunk.hip -- the gated delta net's chunked prefill on AMD CDNA1 and CDNA2
+ * (Wave64, MFMA): `gdn_kkt_solve` (the chunk preamble, a triangular inverse) and `gdn_chunk_scan`
  * (the chunked scan with the recurrent state held in MFMA accumulators).
  *
  * Both are compiled for head_k = head_v = 128 and chunk = 64; `chunk` is RAD_DERIVED and the rows
@@ -44,10 +44,18 @@ enum : int {
     kGdnK     = 128,           /* head_k */
     kGdnV     = 128,           /* head_v */
     kGdnC     = 64,            /* chunk */
-    kGdnBV    = 64,            /* value columns per chunk-scan workgroup */
     kGdnThr   = 256,           /* four Wave64s */
     kGdnKP    = 136,           /* pitch of the [.][128] f16 buffers (272 B, 8-byte aligned) */
-    kGdnCP    = 72,            /* pitch of the [.][64] f16 buffers (144 B, 16-byte aligned) */
+#if defined(RAD_CDNA2)
+    kMi250CUs = 104,           /* per GCD */
+    // Scan fragments are four halves. Advance two LDS banks per row so
+    // sixteen successive rows use sixteen different starting banks.
+    kCsKP     = kGdnK + 4,
+    kCsCP     = kGdnC + 4,
+#else
+    kCsKP     = kGdnKP,
+    kCsCP     = kGdnC + 8,
+#endif
 };
 
 /* A workgroup barrier that orders LDS only. __syncthreads(), and on gfx908 even a bare
@@ -100,8 +108,9 @@ __device__ __forceinline__ void gdn_st8_bf(_Float16* p, uint4 u)
 
 /* ================================================================ gdn_kkt_solve
  *
- * One workgroup per (chunk, k head). The gram K K^T (f16 MFMA, fp32 accumulate) is formed once
- * and kept in LDS as fp32; each v head of the group then forms M[i][l] = beta_i e^{g_i - g_l}
+ * A workgroup handles one chunk and a group of v heads sharing a k head. CDNA2 can split
+ * small grids by v head. Keep the K K^T Gram matrix (f16 MFMA, fp32 accumulate) in registers
+ * on CDNA2 and LDS on CDNA1. Each v head then forms M[i][l] = beta_i e^{g_i - g_l}
  * G[i][l] (i > l) and inverts the unit lower triangular I + M, blocked 16 -> 32 -> 64:
  *
  *   1. the four 16x16 diagonal blocks by fp32 forward substitution, one wave each, lane c owning
@@ -113,16 +122,20 @@ __device__ __forceinline__ void gdn_st8_bf(_Float16* p, uint4 u)
  * (a b ~ ah bh + ah bl + al bh), about 22 bits, so the inverse stays fp32-grade. The decay is
  * applied per element, e^{g_i - g_l} with l < i, which is <= 1 and cannot overflow.
  */
+#if !defined(RAD_CDNA2)
 /* Packed strictly lower gram: row i starts at i (i - 1) / 2. */
 __device__ __forceinline__ int kkt_gidx(int i, int j) { return (i * (i - 1) >> 1) + j; }
+#endif
 
-/* 30.5 KB, so two workgroups share a CU. */
-struct KktSmem {
+/* 22 KiB on CDNA2, about 30 KiB on CDNA1. Two workgroups fit per CU. */
+struct alignas(16) KktSmem {
     union {
         _Float16 k[kGdnC][kGdnKP];             /* the chunk's keys, f16 (dead after the gram) */
         float    X[kGdnC][kGdnC + 4];          /* M, then its inverse in place */
     } u;
+#if !defined(RAD_CDNA2)
     float G[kGdnC * (kGdnC - 1) / 2];          /* the gram's strictly lower part, fp32 */
+#endif
     float T[32][36];                           /* the 64-merge's R P^-1 */
     float gg[kGdnC], bt[kGdnC];                /* this head's gate cumsum and beta */
 };
@@ -158,7 +171,7 @@ __device__ __forceinline__ void gdn_ldB(const float (*X)[P], int row0, int col0,
     for (int e = 0; e < 4; ++e) b[e] = X[r0 + e][c];
 }
 
-template <int ADT /* 0 = bf16 A, 1 = f32 A */>
+template <int ADT /* 0 = bf16 A, 1 = f32 A */, bool PerHead>
 __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
     const uint16_t* __restrict__ k, long k_ld, const float* __restrict__ beta, long b_ld,
     const float* __restrict__ g, long g_ld, void* __restrict__ Ao, long a_ld,
@@ -167,7 +180,7 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
     __shared__ KktSmem s;
     const int tid = threadIdx.x, w = tid >> 6, lane = tid & 63;
     const int r = lane & 15, qd = lane >> 4;
-    const int hk = blockIdx.y;
+    const int hk = PerHead ? blockIdx.y / grp : blockIdx.y;
 
     /* The grid is an upper bound on the chunk count (no device-to-host read to size it); surplus
      * workgroups exit here. */
@@ -203,6 +216,21 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
     gdn_lds_barrier();
 
     /* ---- the gram's lower tiles (mt >= nt): 10 tiles over 4 waves, strictly lower part kept */
+#if defined(RAD_CDNA2)
+    // Give each wave one column tile per row tile, rotating columns to
+    // distribute the ten lower tiles. The same lanes construct M below.
+    v4float gacc[4]{};
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        const int nt = (w - mt) & 3;
+        if (nt <= mt) {
+#pragma unroll
+            for (int ks = 0; ks < kGdnK / 16; ++ks)
+                gacc[mt] = mfma_f16(gdn_frag(&s.u.k[0][0], kGdnKP, mt * 16, ks * 16, lane),
+                                    gdn_frag(&s.u.k[0][0], kGdnKP, nt * 16, ks * 16, lane), gacc[mt]);
+        }
+    }
+#else
     v4float gacc[3];
 #pragma unroll
     for (int t = 0; t < 3; ++t) {
@@ -231,11 +259,12 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
             }
         }
     }
+#endif
     /* M overwrites k: the barrier after the first head's gates orders it after every wave's
      * gram */
 
-    for (int hh = 0; hh < grp; ++hh) {
-        const int hv = hk * grp + hh;
+    for (int hh = 0; hh < (PerHead ? 1 : grp); ++hh) {
+        const int hv = PerHead ? blockIdx.y : hk * grp + hh;
         if (tid < kGdnC) {
             const bool ok = tid < rows;
             s.gg[tid] = ok ? g[(tok0 + tid) * g_ld + hv] : 0.f;
@@ -244,6 +273,19 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
         gdn_lds_barrier();
 
         /* ---- M, strictly lower; padding rows and columns zero (they feed no live row) */
+#if defined(RAD_CDNA2)
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            const int j = ((w - mt) & 3) * 16 + r;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int i = mt * 16 + 4 * qd + e;
+                float m = 0.f;
+                if (j < i && i < rows) m = s.bt[i] * __expf(s.gg[i] - s.gg[j]) * gacc[mt][e];
+                s.u.X[i][j] = m;
+            }
+        }
+#else
 #pragma unroll
         for (int u = 0; u < kGdnC * kGdnC / kGdnThr; ++u) {
             const int idx = tid + u * kGdnThr;
@@ -252,6 +294,7 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
             if (j < i && i < rows) m = s.bt[i] * __expf(s.gg[i] - s.gg[j]) * s.G[kkt_gidx(i, j)];
             s.u.X[i][j] = m;
         }
+#endif
         gdn_lds_barrier();
 
         /* ---- 1. diagonal block w: D = (I + N)^-1, lane c (< 16) owns column c */
@@ -346,11 +389,10 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
 
 /* ================================================================ gdn_chunk_scan
  *
- * One workgroup of eight Wave64s per (64 value columns, v head, sequence); the chunks of a
- * sequence run in order with the state [64 v][128 k] resident in fp32 MFMA accumulators (wave w
- * owns k tile w against all four v tiles). Wave w owns token tile mt = w & 3 and the half
- * hf = w >> 2 of the v tiles (and of the j tiles of P^T), so two waves share each SIMD and hide
- * each other's LDS latency.
+ * One workgroup of eight Wave64s per (BV value columns, v head, sequence). Chunks of a
+ * sequence run in order with the state [BV v][128 k] resident in fp32 MFMA accumulators.
+ * Wave w owns k tile w against every local v tile. It computes token tile mt = w & 3 and
+ * half hf = w >> 2 of the local v tiles. P^T always has four j tiles, two per half.
  *
  *   main loop over d:   U = K S^T  (token x v)      O^T = S Q^T  (v x token)
  *                       P^T = K Q^T (j x i)
@@ -365,30 +407,34 @@ __global__ __launch_bounds__(kGdnThr) CDNA_WAVES(2) void gdn_kkt_kernel(
  */
 enum : int { kCsThr = 512 };
 
-struct CsSmem {
-    _Float16 k[kGdnC][kGdnKP];     /* K chunk [j][d]; scaled by e^{g_last - g_j} after (2) */
-    _Float16 S[kGdnBV][kGdnKP];    /* the state, f16, [v][d] */
-    _Float16 Wt[kGdnBV][kGdnCP];   /* W^T [v][j] */
-    _Float16 Vt[kGdnC][kGdnCP];    /* V staged as [j][v]; then V'^T as [v][j] */
-    _Float16 sA[kGdnC][kGdnCP];    /* sA [i][j] */
+template <int BV>
+struct alignas(16) CsSmem {
+    static_assert(kCsKP % 4 == 0 && kCsCP % 4 == 0, "aligned v4half rows");
+    _Float16 k[kGdnC][kCsKP];     /* K chunk [j][d]; scaled by e^{g_last - g_j} after (2) */
+    _Float16 S[BV][kCsKP];        /* the state, f16, [v][d] */
+    _Float16 Wt[BV][kCsCP];       /* W^T [v][j] */
+    _Float16 Vt[kGdnC][kCsCP];    /* V staged as [j][v]; then V'^T as [v][j] */
+    _Float16 sA[kGdnC][kCsCP];    /* sA [i][j] */
     float ge[kGdnC], gg[kGdnC], gs[kGdnC], bt[kGdnC];
 };
 
-template <int ADT, int SDT /* 0 = f32 state, 1 = f16 */, bool H0, bool HT>
+template <int BV, int ADT, int SDT /* 0 = f32 state, 1 = f16 */, bool H0, bool HT>
 __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
     const uint16_t* __restrict__ q, long q_ld, const uint16_t* __restrict__ k, long k_ld,
     const uint16_t* __restrict__ v, long v_ld, const void* __restrict__ Am, long a_ld,
     const float* __restrict__ g, long g_ld, const float* __restrict__ beta, long b_ld,
-    const void* __restrict__ h0, long h0_slot, long h0_head,
-    void* __restrict__ ht, long ht_slot, long ht_head,
+    const void* h0, long h0_slot, long h0_head,  /* h0 and ht may alias */
+    void* ht, long ht_slot, long ht_head,
     uint16_t* __restrict__ o, long o_ld, const int* __restrict__ cu,
     const int* __restrict__ sidx, long sidx_ld, int grp, float scale)
 {
-    __shared__ CsSmem s;
+    static_assert(BV == 32 || BV == 64);
+    constexpr int tiles = BV / 16, per_wave = tiles / 2;
+    __shared__ CsSmem<BV> s;
     const int tid = threadIdx.x, lane = tid & 63;
     const int w = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int r = lane & 15, qd = lane >> 4;
-    const int v0 = blockIdx.x * kGdnBV, h = blockIdx.y, n = blockIdx.z;
+    const int v0 = blockIdx.x * BV, h = blockIdx.y, n = blockIdx.z;
     const int hk = h / grp;
     const int tb = cu[n], te = cu[n + 1];
     const long slot = sidx ? (long)sidx[(size_t)n * sidx_ld] : (long)n;
@@ -398,9 +444,9 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
 
     /* ---- the state: St[vt] is tile (k tile w, v tile vt), D layout:
      *      column v = 16 vt + r, rows d = 16 w + 4 qd + e */
-    v4float St[4];
+    v4float St[tiles];
 #pragma unroll
-    for (int vt = 0; vt < 4; ++vt) {
+    for (int vt = 0; vt < tiles; ++vt) {
         const size_t off = (size_t)(v0 + vt * 16 + r) * kGdnK + w * 16 + 4 * qd;
         if constexpr (H0) {
             const size_t b0 = (size_t)slot * h0_slot + (size_t)h * h0_head;
@@ -416,15 +462,18 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
         }
     }
 #define CS_SWRITE()                                                                          \
-    _Pragma("unroll") for (int vt_ = 0; vt_ < 4; ++vt_)                                      \
+    _Pragma("unroll") for (int vt_ = 0; vt_ < tiles; ++vt_)                                  \
         gdn_st4h(&s.S[vt_ * 16 + r][w * 16 + 4 * qd], St[vt_][0], St[vt_][1], St[vt_][2],    \
                  St[vt_][3]);
     CS_SWRITE();
 
     /* Next-chunk operands, loaded a chunk of compute ahead; rows past the chunk end load zero. */
     const int irow = mt * 16 + r;
-    enum : int { NKB = kGdnC * kGdnK / 8 / kCsThr, NVB = kGdnC * kGdnBV / 8 / kCsThr };
-    uint4 kb[NKB], vb[NVB];
+    constexpr int NKB = kGdnC * kGdnK / 8 / kCsThr;
+    // Eight lanes load one value row for either width.
+    using VLoad = std::conditional_t<BV == 64, uint4, uint2>;
+    uint4 kb[NKB];
+    VLoad vb;
     uint2 qb[kGdnK / 16];
     using ABuf = typename std::conditional<ADT != 0, float4, uint2>::type;
     ABuf ab[kGdnC / 16];
@@ -439,12 +488,8 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
             kb[u] = rr < nv ? *(const uint4*)(kp + (size_t)rr * k_ld + c) : make_uint4(0u, 0u, 0u, 0u);
         }
         const uint16_t* vp = v + (size_t)c0 * v_ld + (size_t)h * kGdnV + v0;
-#pragma unroll
-        for (int u = 0; u < NVB; ++u) {
-            const int idx = tid + u * kCsThr;
-            const int rr = idx >> 3, c = (idx & 7) * 8;
-            vb[u] = rr < nv ? *(const uint4*)(vp + (size_t)rr * v_ld + c) : make_uint4(0u, 0u, 0u, 0u);
-        }
+        const int vr = tid >> 3, vc = (tid & 7) * (BV / 8);
+        vb = vr < nv ? *(const VLoad*)(vp + (size_t)vr * v_ld + vc) : VLoad{};
         const uint16_t* qp = q + (size_t)(c0 + irow) * q_ld + (size_t)hk * kGdnK + 4 * qd;
 #pragma unroll
         for (int ks = 0; ks < kGdnK / 16; ++ks)
@@ -478,11 +523,9 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
             const int idx = tid + u * kCsThr;
             gdn_st8_bf(&s.k[idx >> 4][(idx & 15) * 8], kb[u]);
         }
-#pragma unroll
-        for (int u = 0; u < NVB; ++u) {
-            const int idx = tid + u * kCsThr;
-            gdn_st8_bf(&s.Vt[idx >> 3][(idx & 7) * 8], vb[u]);
-        }
+        auto* vdst = &s.Vt[tid >> 3][(tid & 7) * (BV / 8)];
+        if constexpr (BV == 64) gdn_st8_bf(vdst, vb);
+        else *(v4half*)vdst = gdn_bf4_h(vb);
         if (tid < kGdnC) {
             const bool ok = tid < nval;
             const float gv = ok ? gr : glast;
@@ -514,25 +557,22 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
         gdn_lds_barrier();                                                 /* (1) */
         if (ci + 1 < nchunk) prefetch(ci + 1);
 
-        /* ---- U = K S^T and O^T = S Q^T on v tiles 2hf, 2hf+1;  P^T = K Q^T on j tiles 2hf, 2hf+1.
+        /* ---- U = K S^T and O^T = S Q^T on local v tiles;  P^T = K Q^T on j tiles 2hf, 2hf+1.
          *      Tiles above the diagonal are computed and masked: a wave-dependent trip count
          *      would put branches in the loop. */
-        v4float U[2], OT[2], PT[2];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            U[i] = (v4float){ 0.f, 0.f, 0.f, 0.f };
-            OT[i] = U[i]; PT[i] = U[i];
-        }
+        v4float U[per_wave]{}, OT[per_wave]{}, PT[2]{};
 #pragma unroll
         for (int ks = 0; ks < kGdnK / 16; ++ks) {
-            const v4half ak = gdn_frag(&s.k[0][0], kGdnKP, mt * 16, ks * 16, lane);
+            const v4half ak = gdn_frag(&s.k[0][0], kCsKP, mt * 16, ks * 16, lane);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const int t16 = (2 * hf + i) * 16;
-                const v4half bs = gdn_frag(&s.S[0][0], kGdnKP, t16, ks * 16, lane);
-                const v4half kj = gdn_frag(&s.k[0][0], kGdnKP, t16, ks * 16, lane);
-                U[i]  = mfma_f16(ak, bs, U[i]);
-                OT[i] = mfma_f16(bs, aq[ks], OT[i]);
+                if (i < per_wave) {
+                    const int t16 = (per_wave * hf + i) * 16;
+                    const v4half bs = gdn_frag(&s.S[0][0], kCsKP, t16, ks * 16, lane);
+                    U[i]  = mfma_f16(ak, bs, U[i]);
+                    OT[i] = mfma_f16(bs, aq[ks], OT[i]);
+                }
+                const v4half kj = gdn_frag(&s.k[0][0], kCsKP, (2 * hf + i) * 16, ks * 16, lane);
                 PT[i] = mfma_f16(kj, aq[ks], PT[i]);
             }
         }
@@ -544,8 +584,8 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
             const float4 gq = *(const float4*)&s.ge[tok0];
             const float bqa[4] = { bq.x, bq.y, bq.z, bq.w }, gqa[4] = { gq.x, gq.y, gq.z, gq.w };
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int vc = (2 * hf + i) * 16 + r;
+            for (int i = 0; i < per_wave; ++i) {
+                const int vc = (per_wave * hf + i) * 16 + r;
                 float wv[4];
 #pragma unroll
                 for (int e = 0; e < 4; ++e)
@@ -571,7 +611,7 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
             /* O^T: column i = 16 mt + r, scaled by scale . e^{g_i} */
             const float og = scale * s.ge[ii];
 #pragma unroll
-            for (int i = 0; i < 2; ++i)
+            for (int i = 0; i < per_wave; ++i)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) OT[i][e] *= og;
         }
@@ -579,12 +619,12 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
 
         /* ---- V' = A W  ->  V'^T [v][i]  (V's staging is dead after (2)) */
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int t16 = (2 * hf + i) * 16;
+        for (int i = 0; i < per_wave; ++i) {
+            const int t16 = (per_wave * hf + i) * 16;
             v4float d = { 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
             for (int ks = 0; ks < kGdnC / 16; ++ks)
-                d = mfma_f16(aA[ks], gdn_frag(&s.Wt[0][0], kGdnCP, t16, ks * 16, lane), d);
+                d = mfma_f16(aA[ks], gdn_frag(&s.Wt[0][0], kCsCP, t16, ks * 16, lane), d);
             gdn_st4h(&s.Vt[t16 + r][mt * 16 + 4 * qd], d[0], d[1], d[2], d[3]);
         }
         /* ---- K <- e^{g_last - g_j} K in place, for the state update (raw K is dead after (2)) */
@@ -602,19 +642,19 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
         /* ---- O^T += V'^T sA^T, store */
         {
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int t16 = (2 * hf + i) * 16;
+            for (int i = 0; i < per_wave; ++i) {
+                const int t16 = (per_wave * hf + i) * 16;
 #pragma unroll
                 for (int ks = 0; ks < kGdnC / 16; ++ks)
-                    OT[i] = mfma_f16(gdn_frag(&s.Vt[0][0], kGdnCP, t16, ks * 16, lane),
-                                     gdn_frag(&s.sA[0][0], kGdnCP, mt * 16, ks * 16, lane), OT[i]);
+                    OT[i] = mfma_f16(gdn_frag(&s.Vt[0][0], kCsCP, t16, ks * 16, lane),
+                                     gdn_frag(&s.sA[0][0], kCsCP, mt * 16, ks * 16, lane), OT[i]);
             }
             const int ii = mt * 16 + r;
             if (ii < nval) {
                 uint16_t* op = o + (size_t)(c0 + ii) * o_ld + (size_t)h * kGdnV + v0 + 4 * qd;
 #pragma unroll
-                for (int i = 0; i < 2; ++i)
-                    *(uint2*)(op + (2 * hf + i) * 16) =
+                for (int i = 0; i < per_wave; ++i)
+                    *(uint2*)(op + (per_wave * hf + i) * 16) =
                         make_uint2(f32x2_to_bf16x2(OT[i][0], OT[i][1]),
                                    f32x2_to_bf16x2(OT[i][2], OT[i][3]));
             }
@@ -624,7 +664,7 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
         {
             const float el = __expf(glast);
 #pragma unroll
-            for (int vt = 0; vt < 4; ++vt)
+            for (int vt = 0; vt < tiles; ++vt)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) St[vt][e] *= el;
             const int dcol = w * 16 + r;
@@ -634,21 +674,27 @@ __global__ __launch_bounds__(kCsThr) void gdn_chunk_scan_kernel(
                 const v4half ak = { s.k[j0][dcol], s.k[j0 + 1][dcol], s.k[j0 + 2][dcol],
                                     s.k[j0 + 3][dcol] };
 #pragma unroll
-                for (int vt = 0; vt < 4; ++vt)
-                    St[vt] = mfma_f16(ak, gdn_frag(&s.Vt[0][0], kGdnCP, vt * 16, ks * 16, lane),
+                for (int vt = 0; vt < tiles; ++vt)
+                    St[vt] = mfma_f16(ak, gdn_frag(&s.Vt[0][0], kCsCP, vt * 16, ks * 16, lane),
                                       St[vt]);
             }
         }
-        /* s.S was last read before (2) */
-        CS_SWRITE();
-        gdn_lds_barrier();                                                 /* (4) */
+        /* Only the next chunk needs the half-precision copy in LDS.
+         * The final store uses the fp32 accumulators directly. */
+#if defined(RAD_CDNA2)
+        if (ci + 1 < nchunk)
+#endif
+        {
+            CS_SWRITE();
+            gdn_lds_barrier();                                             /* (4) */
+        }
     }
 #undef CS_SWRITE
 
     if constexpr (HT) {
         const size_t b0 = (size_t)slot * ht_slot + (size_t)h * ht_head;
 #pragma unroll
-        for (int vt = 0; vt < 4; ++vt) {
+        for (int vt = 0; vt < tiles; ++vt) {
             const size_t off = b0 + (size_t)(v0 + vt * 16 + r) * kGdnK + w * 16 + 4 * qd;
             if constexpr (SDT) {
                 *(v4half*)((_Float16*)ht + off) = (v4half){ gdn_h(St[vt][0]), gdn_h(St[vt][1]),
@@ -668,6 +714,7 @@ static int gdn_seqs(const RadTensor* cu, int* N)
 {
     if (!cu || cu->dtype != RAD_I32) return CDNA_NO(cu ? RAD_E_DTYPE : RAD_E_INVAL);
     if (cu->rank != 1 || cu->shape[0] < 2) return CDNA_NO(RAD_E_SHAPE);
+    if (cu->shape[0] - 1 > INT32_MAX) return CDNA_NO(RAD_E_SHAPE);
     if (cu->stride[0] != 1) return CDNA_NO(RAD_E_STRIDE);
     *N = (int)(cu->shape[0] - 1);
     return RAD_OK;
@@ -738,16 +785,31 @@ extern "C" int cdna_rad_gdn_kkt_solve(const RadArgs* a, RadStream stream)
     if (T > 0x7fffffffLL / 2) return CDNA_NO(RAD_E_SHAPE);
 
     const int grp = (int)(H / Hg);
-    const long long nchunk_ub = (T + kGdnC - 1) / kGdnC + N;
+#if defined(RAD_CDNA2)
+    // Each sequence wastes at most 63 rows in its last chunk. The
+    // populated spans need not start at row zero in a mixed batch.
+    const long long split_chunks = (T + (long long)N * (kGdnC - 1)) / kGdnC;
+#endif
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)nchunk_ub, (unsigned)Hg), block(kGdnThr);
+    auto launch = [&](auto split, long long nchunk_ub) {
+        constexpr bool per_head = decltype(split)::value;
+        const dim3 grid((unsigned)nchunk_ub, (unsigned)(per_head ? H : Hg)), block(kGdnThr);
 #define KKT_LAUNCH(ADTV)                                                                      \
-    CDNA_KLAUNCH(CDNA_KNAME(gdn_kkt_kernel<ADTV>), grid, block, s,                             \
+    CDNA_KLAUNCH(CDNA_KNAME(gdn_kkt_kernel<ADTV, per_head>), grid, block, s,                   \
                  (const uint16_t*)k->data, (long)k_ld, (const float*)bt->data, (long)b_ld,     \
                  (const float*)g->data, (long)g_ld, A->data, (long)a_ld,                       \
                  (const int*)cu->data, N, grp)
-    if (A->dtype == RAD_F32) KKT_LAUNCH(1); else KKT_LAUNCH(0);
+        if (A->dtype == RAD_F32) KKT_LAUNCH(1); else KKT_LAUNCH(0);
 #undef KKT_LAUNCH
+    };
+#if defined(RAD_CDNA2)
+    // A per-v-head grid duplicates the Gram computation. Split only if
+    // two groups per CU suffice even for the upper bound on chunk count.
+    if (grp > 1 && split_chunks <= (2 * kMi250CUs) / H)
+        launch(std::true_type{}, split_chunks);
+    else
+#endif
+        launch(std::false_type{}, (T + kGdnC - 1) / kGdnC + N);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
@@ -829,9 +891,11 @@ extern "C" int cdna_rad_gdn_chunk_scan(const RadArgs* a, RadStream stream)
     const float scale = (float)cdna_getf_or(a, "scale", 1.0);
     const int grp = (int)(H / Hg);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)(kGdnV / kGdnBV), (unsigned)H, (unsigned)N), block(kCsThr);
+    auto launch = [&](auto width) {
+        constexpr int BV = decltype(width)::value;
+        const dim3 grid(kGdnV / BV, (unsigned)H, (unsigned)N), block(kCsThr);
 #define CS_LAUNCH(ADTV, SDTV, H0V, HTV)                                                       \
-    CDNA_KLAUNCH(CDNA_KNAME(gdn_chunk_scan_kernel<ADTV, SDTV, H0V, HTV>), grid, block, s,      \
+    CDNA_KLAUNCH(CDNA_KNAME(gdn_chunk_scan_kernel<BV, ADTV, SDTV, H0V, HTV>), grid, block, s,  \
                  (const uint16_t*)q->data, (long)q_ld, (const uint16_t*)k->data, (long)k_ld,   \
                  (const uint16_t*)v->data, (long)v_ld, A->data, (long)a_ld,                    \
                  (const float*)g->data, (long)g_ld, (const float*)bt->data, (long)b_ld,        \
@@ -844,10 +908,18 @@ extern "C" int cdna_rad_gdn_chunk_scan(const RadArgs* a, RadStream stream)
          else if (h0)  CS_LAUNCH(ADTV, SDTV, true, false);                                     \
          else if (ht)  CS_LAUNCH(ADTV, SDTV, false, true);                                     \
          else          CS_LAUNCH(ADTV, SDTV, false, false); } while (0)
-    const int sdt = st_dt == RAD_F16;
-    if (A->dtype == RAD_F32) { if (sdt) CS_PICK_H(1, 1); else CS_PICK_H(1, 0); }
-    else                     { if (sdt) CS_PICK_H(0, 1); else CS_PICK_H(0, 0); }
+        const int sdt = st_dt == RAD_F16;
+        if (A->dtype == RAD_F32) { if (sdt) CS_PICK_H(1, 1); else CS_PICK_H(1, 0); }
+        else                     { if (sdt) CS_PICK_H(0, 1); else CS_PICK_H(0, 0); }
 #undef CS_PICK_H
 #undef CS_LAUNCH
+    };
+#if defined(RAD_CDNA2)
+    // With 32 columns each group repeats K Q^T but needs half the state.
+    // Use this layout when the four groups per head fit in one CU round.
+    if (N <= (kMi250CUs / 4) / H) launch(std::integral_constant<int, 32>{});
+    else
+#endif
+        launch(std::integral_constant<int, 64>{});
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
