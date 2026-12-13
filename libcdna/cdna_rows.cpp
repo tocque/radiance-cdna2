@@ -1033,7 +1033,7 @@ static const RadKernelInfo kKernels[] = {
 
 #ifdef RAD_CDNA2
     { "moe_gemm_bf16", "moe_gemm", "moe", "Grouped MFMA over expert-sorted runs",
-      "K a multiple of 8, 16 sorted rows per tile", "bf16 x and weights, f32 accumulation, bf16 y",
+      "K a multiple of 8, 16 or 48 sorted rows per tile", "bf16 x and weights, f32 accumulation, bf16 y",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeGemmBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_moe_gemm_bf16, nullptr, nullptr, nullptr, nullptr },
 #endif
