@@ -14,7 +14,8 @@
  *
  * The mixing matrices may be BF16 or scaled E4M3. The scaled matrices use the lm-head's joined
  * layout and GEMM. Both paths keep the products in f32 until the gating operations round them.
- * Rows are processed 256 at a time to bound scratch use.
+ * Rows are processed in chunks. CDNA2 can join full 256-row chunks for the
+ * BF16 projections when the slice reduction fits in registers.
  */
 
 #include <hip/hip_runtime.h>
@@ -48,6 +49,20 @@ constexpr int kMaxHc     = 8;
 
 #if defined(RAD_CDNA2)
 constexpr int kHcBf16SmallRows = 4;
+
+// Combining only complete chunks preserves the original split count and
+// small-row dispatch of the tail. The fused projection needs just N and d.
+int hc_fused_rows(long long rows)
+{
+    constexpr int limit = 2048;
+    const int full = rows >= limit ? limit : int(rows / kChunkRows) * kChunkRows;
+    return full >= 3 * kChunkRows ? full : 0;
+}
+
+int64_t hc_fused_bytes(int rows)
+{
+    return int64_t(rows) * (kHcDownInput + kHcDownOutput) * sizeof(uint16_t);
+}
 
 int hc_int_option(const char* name, int fallback)
 {
@@ -613,8 +628,17 @@ extern "C" int64_t cdna_rad_hc_read_scratch(const RadArgs* a)
     const long long lr = cdna_geti_or(a, "lowrank", 0);
     if (M <= 0 || n <= 0 || hc <= 0 || lr <= 0) return 0;
     const long long R = M < kChunkRows ? M : kChunkRows;
-    return (int64_t)(align256((size_t)R * hc * n * 2) + align256((size_t)R * lr * 4) +
-                     align256((size_t)R * lr * 2) + align256((size_t)R * hc * n * 4));
+    const int64_t bytes = (int64_t)(align256((size_t)R * hc * n * 2) + align256((size_t)R * lr * 4) +
+                                    align256((size_t)R * lr * 2) + align256((size_t)R * hc * n * 4));
+#if defined(RAD_CDNA2)
+    const char* mix = cdna_gets(a, "mix");
+    if (n == kHcNormWidth && hc == kHcNormStreams && lr == kHcDownOutput &&
+        mix && !strcmp(mix, "bf16") && cdna2_hc_tiles() == HcTiles::Fused) {
+        const int64_t compact = hc_fused_bytes(hc_fused_rows(M));
+        if (compact > bytes) return compact;
+    }
+#endif
+    return bytes;
 }
 
 extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
@@ -709,6 +733,11 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
         lr == kHcDownOutput && hn == kHcDownInput && down->dtype == RAD_BF16 &&
         down->stride[0] % 4 == 0 && cdna_aligned(down->data, 8);
     static const int down_split_slices = hc_int_option("RADIANCE_CDNA2_HC_DOWN_SPLIT_SLICES", 0);
+    const bool fuse_slices = batch_norm_geometry && split_geometry &&
+        cdna2_hc_tiles() == HcTiles::Fused && down_split_slices == 0 &&
+        down_wave_max_rows < kChunkRows && up_wave_max_rows < kChunkRows &&
+        a->scratch_bytes >= hc_fused_bytes(hc_fused_rows(rows));
+    auto* const split_db = db;
     // The split-K partials fit in the scratch reserved for the up projection.
     const auto launch_split_down = [&](int rc, HcInjection gates = {}) {
         return cdna2_hc_down_split(Nb, static_cast<const uint16_t*>(down->data), Gb, db, rc,
@@ -748,9 +777,13 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
         else HC_SMALL(8);
 #undef HC_SMALL
     }
-    for (long long r0 = 0; !small && r0 < rows; r0 += R) {
-        const int rc = (int)(rows - r0 < R ? rows - r0 : R);
+    int rc;
+    for (long long r0 = 0; !small && r0 < rows; r0 += rc) {
+        rc = (int)(rows - r0 < R ? rows - r0 : R);
 #if defined(RAD_CDNA2)
+        const int fused = fuse_slices ? hc_fused_rows(rows - r0) : 0;
+        if (fused) rc = fused;
+        db = fused ? Nb + rc * kHcDownInput : split_db;
         const bool batch_rows = rc > kHcBf16SmallRows;
         const bool use_split_down = split_geometry && (batch_rows || split_down == SplitDown::All);
 #endif
@@ -824,7 +857,7 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
         }
         const BatchNorm norm = batch_rows && batch_norm_geometry ? batch_norm : BatchNorm::Generic;
         const bool wave_down = batch_rows && rc <= down_wave_max_rows && down->dtype == RAD_BF16;
-        const bool inject_on_reduce = norm == BatchNorm::Split && use_split_down && !wave_down;
+        const bool inject_on_reduce = norm == BatchNorm::Split && use_split_down && !wave_down && !fused;
         if (norm == BatchNorm::Split) {
             launch_split_norm(inject_on_reduce ? nullptr : inj_weights);
         } else if (norm == BatchNorm::Fused) {
@@ -837,7 +870,13 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
 #endif
 #undef HC_NORM
 #if defined(RAD_CDNA2)
-        if (wave_down) {
+        if (fused) {
+            CDNA_KLAUNCH(CDNA_KNAME(cdna2_hc_down_tiled_kernel<8, true>),
+                         dim3(kHcDownOutput / 32, rc / 32), dim3(256), st, Nb,
+                         static_cast<const uint16_t*>(down->data), nullptr, rc,
+                         down->stride[0], db, 1.0f / (float)hc);
+            if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
+        } else if (wave_down) {
             CDNA_KLAUNCH(hc_down_bf16_small_kernel<GenUnchained>, dim3((unsigned)(lr / 2), (unsigned)rc),
                          dim3(2 * kWave), st, Nb, static_cast<const uint16_t*>(down->data), db,
                          (int)hn, (int)lr, down->stride[0], 1.0f / (float)hc);
@@ -861,9 +900,16 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
         }
         if (hc == kHcUpStreams && up->dtype == RAD_BF16) {
             const dim3 grid((n + 15) / 16, (rc + 15) / 16);
-            // BF16 HC ranks are multiples of 32. Load 16 MFMA operands at a time
-            // where possible and pairs for the remaining rank geometries.
-            if (lr % 256 == 0)
+            // Short ranks amortize a four-stream tile later than long ranks.
+            const bool tiled = batch_rows && cdna2_hc_tiles() != HcTiles::Off;
+            if (tiled && rc <= (lr < 96 ? 192 : 64))
+                CDNA_KLAUNCH(cdna2_hc_up_tiled_kernel<16>, grid, dim3(kHcUpThreads), st,
+                             db, up_weights, Nb, out, rc, (int)n, (int)lr, up->stride[0], xrow);
+            else if (tiled)
+                CDNA_KLAUNCH(cdna2_hc_up_tiled_kernel<64>, dim3((n + 15) / 16, (rc + 63) / 64),
+                             dim3(kHcUpThreads), st, db, up_weights, Nb, out, rc, (int)n, (int)lr,
+                             up->stride[0], xrow);
+            else if (lr % 256 == 0)
                 CDNA_KLAUNCH(cdna2_hc_up_mix_kernel<16>, grid, dim3(kHcUpThreads), st,
                              db, up_weights, Nb, out, rc, (int)n, (int)lr, up->stride[0], xrow);
             else

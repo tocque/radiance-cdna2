@@ -255,7 +255,7 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "HC read M=%d inject=1 gain=f32\n", rows);
         verify(*gpu, *ref, stream, rows, true, true, false, output);
     }
-    for (int rows : {32, 33, 64}) {
+    for (int rows : {31, 32, 33, 63, 64, 65}) {
         std::fprintf(stderr, "HC read M=%d inject=1 gain=f32\n", rows);
         verify(*gpu, *ref, stream, rows, true, true, false, output, false);
     }
@@ -271,11 +271,18 @@ int main(int argc, char** argv)
     // Last output read has no injection. Check a partial channel tile separately.
     verify(*gpu, *ref, stream, 16, false, false, false, output);
     verify(*gpu, *ref, stream, 17, true, true, true, output, false, 128, kWidth + 8);
+    // The last wave owns a partial row tile. Exercise both the shared
+    // input panel and the masked last column of the up projection.
+    verify(*gpu, *ref, stream, 97, true, true, true, output, false, 128, kWidth + 8);
+    verify(*gpu, *ref, stream, 129, false, false, false, output, false);
     const auto* wr = cdna2.row("hc_write_read_bf16");
     const auto* wr_ref = libref.row("ref_hc_write_read");
     require(wr && wr->launch && wr->scratch && wr_ref && wr_ref->launch, "missing HC write/read rows");
-    for (int rows : {16, 17})
+    for (int rows : {16, 17, 257})
         verify(*wr, *wr_ref, stream, rows, true, false, false, output, false, kLowRank, kWidth, true);
+    // Four complete chunks can share N and d, followed by a 17-row
+    // split-K tail. Check the scratch transition and injection offset.
+    verify(*wr, *wr_ref, stream, 1024 + 17, true, false, false, output, false, kLowRank, kWidth, true);
     hipcheck(hipStreamDestroy(stream), "destroy HC stream");
     if (output) {
         output_file.close();

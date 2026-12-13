@@ -4,6 +4,7 @@
 
 #include "cdna2_hc_down.h"
 #include "cdna2_hc_norm.h"
+#include "cdna2_hc_tile.h"
 #include "cdna2_mfma.h"
 #include "cdna_args.h"
 
@@ -60,6 +61,68 @@ cdna2_hc_down_partial_kernel(const uint16_t* __restrict__ a, const uint16_t* __r
     }
 }
 
+// Four waves cover a 32x32 tile of one K slice. Each 32x64 panel is
+// consumed twice. When the rows supply enough workgroups, keep all
+// slices in registers and reduce in the same left-to-right FP32 order.
+template <int Slices, bool Fuse = false>
+__global__ void __launch_bounds__(256)
+cdna2_hc_down_tiled_kernel(const uint16_t* __restrict__ a, const uint16_t* __restrict__ w,
+                           float* __restrict__ partial, int rows, int64_t weight_ld,
+                           uint16_t* __restrict__ out, float inv_hc)
+{
+    constexpr int kPanel = 64, chunk = kHcDownInput / Slices;
+    using Panel = HcPanel<kPanel>;
+    static_assert(chunk % kPanel == 0 && Panel::rows == 32);
+    __shared__ Panel inputs, weights;
+    const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
+    const int row = blockIdx.y * Panel::rows, col = blockIdx.x * Panel::rows;
+    const int src = row + Panel::row();
+    const auto* input = a + (src < rows ? src : 0) * kHcDownInput;
+    const auto* weight = w + (col + Panel::row()) * weight_ld;
+    const int mr = (wave / 2) * 16, nr = (wave % 2) * 16;
+    v4float sum{};
+#pragma nounroll
+    for (int slice = 0; slice < (Fuse ? Slices : 1); ++slice) {
+        const int base = (Fuse ? slice : blockIdx.z) * chunk;
+        const auto* ar = input + base;
+        const auto* wr = weight + base;
+        HcPack av = Panel::load(ar), wv = Panel::load(wr);
+        v4float even{}, odd{};
+#pragma nounroll
+        for (int k = 0; k < chunk; k += kPanel) {
+            __syncthreads();
+            inputs.store(av);
+            weights.store(wv);
+            if (k + kPanel < chunk) {
+                av = Panel::load(ar + k + kPanel);
+                wv = Panel::load(wr + k + kPanel);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < kPanel / 16; ++i) {
+                const auto x = inputs.operand(mr + lane % 16, i);
+                const auto y = weights.operand(nr + lane % 16, i);
+                if (i % 2 == 0) even = cdna2_mfma_bf16(x, y, even);
+                else odd = cdna2_mfma_bf16(x, y, odd);
+            }
+        }
+        const v4float part = even + odd;
+        sum = slice == 0 ? part : sum + part;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = row + mr + 4 * (lane / 16) + i;
+        if (r >= rows) continue;
+        const int index = r * kHcDownOutput + col + nr + lane % 16;
+        if constexpr (Fuse) {
+            const float v = sum[i] * inv_hc;
+            out[index] = f32_to_bf16(v * (1.0f / (1.0f + expf(-v))));
+        } else {
+            partial[blockIdx.z * rows * kHcDownOutput + index] = sum[i];
+        }
+    }
+}
+
 template <int Slices>
 __global__ void __launch_bounds__(256)
 cdna2_hc_down_reduce_silu_kernel(const float* __restrict__ partial, uint16_t* __restrict__ out,
@@ -88,9 +151,15 @@ int cdna2_hc_down_split_launch(const uint16_t* a, const uint16_t* w, float* part
                               hipStream_t stream, HcInjection inj)
 {
     static_assert(Slices * kHcDownOutput <= kHcDownInput);
-    const dim3 grid(kHcDownOutput / 16, (rows + 15) / 16, Slices);
-    CDNA_KLAUNCH(cdna2_hc_down_partial_kernel<Slices>, grid, dim3(kWave), stream,
-                 a, w, partial, rows, weight_ld);
+    if (rows > 16 && cdna2_hc_tiles() != HcTiles::Off) {
+        const dim3 grid(kHcDownOutput / 32, (rows + 31) / 32, Slices);
+        CDNA_KLAUNCH(cdna2_hc_down_tiled_kernel<Slices>, grid, dim3(256), stream,
+                     a, w, partial, rows, weight_ld, nullptr, inv_hc);
+    } else {
+        const dim3 grid(kHcDownOutput / 16, (rows + 15) / 16, Slices);
+        CDNA_KLAUNCH(cdna2_hc_down_partial_kernel<Slices>, grid, dim3(kWave), stream,
+                     a, w, partial, rows, weight_ld);
+    }
     if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);
     const dim3 blocks(rows, inj.weights ? 1 + kHcNormStreams : 1);
     CDNA_KLAUNCH(cdna2_hc_down_reduce_silu_kernel<Slices>, blocks, dim3(kHcDownOutput),
