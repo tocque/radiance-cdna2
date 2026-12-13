@@ -1013,6 +1013,8 @@ struct Config {
     int64_t long_prefill_token_threshold = 0;
     int64_t prefill_interleave = 0;    /* --prefill-interleave: decode-only steps between chunks;
                                         * -1 auto (Scheduler::interleave_steps) */
+    /* Minimum uncached tokens at admission for a prefill to arm decode-only steps. */
+    int64_t prefill_interleave_min_tokens = 0;
     /* --mixed-step-target-ms: soft duration target for a mixed prefill/decode step. The scheduler
      * learns an aggregate prefill-row cap from completed mixed steps; 0 keeps the fixed policy. */
     int64_t mixed_step_target_ms = 0;

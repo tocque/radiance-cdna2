@@ -283,6 +283,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  "prompt unfinished while other sequences decode, decode-only steps follow for up "
                  "to %.2f of the chunk step's measured time (at most %lld steps)",
                  cfg.prefill_interleave_share, (long long)kInterleaveAutoMax);
+    if (cfg.prefill_interleave != 0 && cfg.prefill_interleave_min_tokens > 0)
+        RAD_INFO("scheduler: --prefill-interleave-min-tokens %lld: only unfinished prefills "
+                 "with at least this many uncached tokens at admission arm decode-only steps",
+                 (long long)cfg.prefill_interleave_min_tokens);
     mixed_target_.reset();
     m_.mixed_step_target_prefill_cap = 0;
     if (cfg.mixed_step_target_ms > 0) {
@@ -3532,6 +3536,12 @@ const RadBatch* Scheduler::step(int* status) {
             if (!e.is_prefill || e.produces_token) continue;
             if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
                 (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
+                continue;
+            /* Sharing a step can split even a short prompt. Use the work at admission,
+             * including any output being recomputed, so a long prefill stays eligible as
+             * its tail shrinks. Only the prefix actually restored is free. */
+            if (cfg_.prefill_interleave_min_tokens > 0 &&
+                reqs_[(size_t)e.slot]->seq_len() - e.req->n_cached < cfg_.prefill_interleave_min_tokens)
                 continue;
             continues = true;
         }
