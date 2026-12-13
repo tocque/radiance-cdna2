@@ -353,6 +353,25 @@ falls back to one workgroup per Q/K group. In prefill, independent
 eight-token convolution tiles share the original 64-token scan boundary.
 Only the first tile of a sequence updates its convolution history.
 
+The MI250 prefill schedule uses the following geometry per GCD.
+
+* In the canonical BF16 GEMM, the local QKVZ weight has N=6144 and
+  K=2048. Above 384 rows, 128×128 tiles visit up to eight token tiles
+  per weight tile before advancing to the next weight tile. The dispatch
+  uses shape, so a different BF16 projection with the same dimensions
+  also matches. The output projection and a/b keep their own schedules.
+* KKT keeps the lower Gram tiles in registers. A small grid splits work
+  by value head when the upper bound on workgroups fits two per CU.
+  Otherwise each key head shares its Gram tiles across its value heads.
+* Scan uses 32 value columns per workgroup when four workgroups per
+  value head and sequence fit in 104 CUs. Larger grids use 64 columns.
+  With 16 local value heads this gives a single sequence 64 workgroups.
+  Each workgroup still advances through 64-token chunks in order.
+
+The device regression checks continuation at **aligned** call boundaries.
+Splitting inside a chunk changes where the cumulative gate restarts and
+where intermediate values are rounded.
+
 ### CDNA2 weight prefetch
 
 For single-row BF16 GDN decode without speculation, the per-head recurrence
