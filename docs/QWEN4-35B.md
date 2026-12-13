@@ -198,28 +198,48 @@ reproduced all 9,000 tokens from the old build.
 
 ### BF16 HyperConnection on CDNA2
 
-Prefill, decode and verification use the row count of each HC chunk (up to
-256 rows). The unchained one-to-four-row Qwen4 variants above also handle
-a short final chunk. For larger chunks with four 2048-wide streams, each
-stream has a separate RMSNorm. When the down projection uses split-K, the
-optional injection gates run in independent workgroups in the same dispatch
-as the FP32 reduction and SiLU. The final HC read skips the gates.
+HC uses 256-row chunks. The one-to-four-row Qwen4 variants also handle
+a short final chunk. Each of the four 2048-wide streams has a separate
+RMSNorm. The final HC read skips the optional injection gates.
 Set `RADIANCE_CDNA2_HC_NORM_SPLIT_BATCH=0` to use the generic norm.
 
 The aligned BF16 8192-to-256 projection uses 32 slices through 16 rows,
-16 through 32, and 8 beyond that. The partials reuse HC scratch. Operand
-prefetch preserves the two accumulation chains within each slice. Set
-`RADIANCE_CDNA2_HC_DOWN_SPLIT_K=0` to disable split-K, `1` for the default
-(starting at five rows), or `all` to include smaller chunks. Changing the
-slice count or the reduction order can change generated tokens.
+16 through 32, and 8 beyond that. Above 16 rows, four waves cooperate
+on a 32-by-32 output tile and reuse 64-element K panels in LDS. Each
+slice retains two alternating FP32 accumulation chains. The reduction
+consumes the slice sums in order, then applies SiLU and rounds to BF16.
+Set `RADIANCE_CDNA2_HC_DOWN_SPLIT_K=0` to disable split-K, `1` for the
+default (starting at five rows), or `all` to include smaller chunks.
+Changing the slice count or reduction order can change generated tokens.
 
-A four-stream BF16 up projection on the batch MFMA path computes four
-16-by-16 gate tiles together. Each wave rounds its sigmoid values to BF16
-and shares them in LDS. The same workgroup then mixes the four normalized
-streams in order. Unsplit HC projections prefetch groups of MFMA operands
-while keeping the original FP32 accumulation order.
+At the default split settings, Qwen4 BF16 reads can join three to eight
+complete chunks. Each workgroup then processes all eight K slices and
+reduces them in registers. This path stores only the normalized inputs
+and the low-rank activations in scratch (33 MiB at 2048 rows). The
+injection kernel reads the rounded norms separately. Smaller reads use
+the original FP32 partial buffer and can run injection in the reduction
+dispatch. A partial final chunk retains its own projection dispatch.
+
+The four-stream BF16 up projection uses 32-element K panels. Through 64
+rows (192 for ranks 32 and 64), four waves share 16 input rows and each
+computes one stream. Above that point, each wave owns 16 rows and mixes
+all four streams in registers. Both paths round each sigmoid to BF16
+before the four ordered multiply-adds.
+
+Set `RADIANCE_CDNA2_HC_TILES=split` to keep the tiled projections with
+256-row chunks and separate FP32 partials. Set it to `0` to restore the
+previous kernels and scratch budget.
 
 ### Exact BF16 AllReduce on MI250
+
+TP2 groups with a declared capacity above 2 MiB use one staging buffer.
+Standalone reductions with a multiple of eight BF16 elements can load
+vectors at any BF16-aligned address. One wave per block batches peer reads
+and adds rank 0 then rank 1. Both ranks choose the same grid from the
+element count, including when one fuses the HC write. The ready and done
+exchanges retire every peer read before the next call can change the grid.
+Set `RADIANCE_CDNA2_TP2_SINGLE_AR=0` to restore the single-buffer scalar
+path and grid.
 
 Double-buffered TP2 reductions use up to eight workgroups. Each owns the
 same 256-element stripes across steps, including fused HC and gather.
