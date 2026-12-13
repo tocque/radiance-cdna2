@@ -309,6 +309,107 @@ void run(const KernelPlugin& plugin, int rank, int decode, int window, Mode mode
     if (fused->fini) fused->fini(args.instance);
 }
 
+// Feed identical, already projected rows to a single sequence in one call and
+// across calls. Splits on a 64-token boundary preserve both the decay cumsum
+// and the KKT systems. No BF16 rounding is allowed at the FP32 state handoff.
+void prefill_pieces(const KernelPlugin& plugin, int rank)
+{
+    constexpr int capacity = 2048, depth = 3;
+    std::mt19937 rng(61193 + rank);
+    auto bf16 = [&](size_t n) {
+        std::vector<uint16_t> data(n);
+        for (auto& x : data) x = rad_f32_to_bf16(float(int(rng() % 511) - 255) / 256.0f);
+        return data;
+    };
+    const auto projected = bf16(capacity * x_pitch);
+    const Device<uint16_t> x(projected), ab(bf16(capacity * ab_pitch)), taps(bf16(channels * 4));
+    // Slow decay keeps the incoming state visible well beyond each boundary.
+    const Device<float> alog(std::vector<float>(heads, -4.0f)), dt(std::vector<float>(heads, -1.0f));
+    const Device<float> gain(std::vector<float>(dim, 1.0f));
+    const auto prep = plugin.row_or_throw("gdn_conv_prep_w4_h128_bf16")->launch;
+    const auto solve = plugin.row_or_throw("gdn_kkt_solve_k128_c64")->launch;
+    const auto scan = plugin.row_or_throw("gdn_chunk_scan_k128_v128_c64")->launch;
+    const auto gate = plugin.row_or_throw("gdn_gated_rmsnorm_h128_bf16")->launch;
+    const RadParam params[] = {
+        RAD_INT("head_k", dim), RAD_INT("head_v", dim), RAD_INT("n_head_v", heads),
+        RAD_INT("conv_width", 4), RAD_INT("chunk", 64), RAD_INT("channels", dim),
+        RAD_STR("act", "sigmoid"), RAD_F64("eps", 1e-6), RAD_F64("scale", 1.0 / std::sqrt(double(dim))),
+    };
+    hipStream_t stream{};
+    hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create prefill stream");
+    auto launch = [&](RadLaunchFn fn, std::initializer_list<RadTensor> tensors, const char* what) {
+        RadArgs a{};
+        a.rank = rank; a.world_size = 2;
+        a.p = params; a.n_p = std::size(params);
+        a.t = tensors.begin(); a.n_t = int(tensors.size());
+        check(fn(&a, stream) == RAD_OK, what);
+    };
+    auto test = [&](int rows, int limit) {
+        std::printf("TP2 GDN rank %d, single sequence %d rows vs calls of up to %d rows\n",
+                    rank, rows, limit);
+        const auto cv = bf16(channels * depth);
+        const std::vector<float> st(heads * dim * dim, 0.0f);
+        Buffers whole(cv, st, rows), pieces(cv, st, rows);
+        const std::vector<uint16_t> sentinel(rows * value, 0x7fc0);
+        const Device<uint16_t> whole_gate(sentinel), pieces_gate(sentinel);
+        // Each call has a fresh [0, count] cu_seqlens and a continuing context.
+        std::vector<int32_t> meta{0, rows, 0};
+        for (int start = 0; start < rows; start += limit)
+            meta.insert(meta.end(), {0, std::min(limit, rows - start), start});
+        const Device<int32_t> positions(meta);
+        auto issue = [&](Buffers& buf, const Device<uint16_t>& gated, size_t i) {
+            const int n = meta[i + 1], start = meta[i + 2];
+            const auto cu = tens(positions.p + i, RAD_I32, {2});
+            const auto ctx = tens(positions.p + i + 2, RAD_I32, {1});
+            const auto slot = tens(positions.p, RAD_I32, {1});
+            const auto history = tens(buf.history.p, RAD_BF16, {1, channels, depth});
+            const auto state = tens(buf.state.p, RAD_F32, {1, heads, dim, dim});
+            const auto input = tens(x.p + start * x_pitch, RAD_BF16, {n, channels}, {x_pitch, 1});
+            const auto z = tens(x.p + start * x_pitch + channels, RAD_BF16, {n, value}, {x_pitch, 1});
+            const auto a = tens(ab.p + start * ab_pitch, RAD_BF16, {n, heads}, {ab_pitch, 1});
+            const auto b = tens(ab.p + start * ab_pitch + heads, RAD_BF16, {n, heads}, {ab_pitch, 1});
+            const auto q = tens(buf.q.p + start * key, RAD_BF16, {n, groups, dim});
+            const auto k = tens(buf.k.p + start * key, RAD_BF16, {n, groups, dim});
+            const auto v = tens(buf.v.p + start * value, RAD_BF16, {n, heads, dim});
+            const auto g = tens(buf.g.p + start * heads, RAD_F32, {n, heads});
+            const auto beta = tens(buf.beta.p + start * heads, RAD_F32, {n, heads});
+            const auto inv = tens(buf.inverse.p + start * heads * 64, RAD_BF16, {n, heads, 64});
+            const auto raw = tens(buf.out.p + start * value, RAD_BF16, {n, heads, dim});
+            const auto out = tens(gated.p + start * value, RAD_BF16, {n, heads, dim});
+            launch(prep, {input, tens(taps.p, RAD_BF16, {channels, 4}), {},
+                          tens(alog.p, RAD_F32, {heads}), tens(dt.p, RAD_F32, {heads}),
+                          history, cu, a, b, slot, ctx, q, k, v, g, beta}, "prefill convolution");
+            launch(solve, {k, beta, g, cu, inv}, "prefill KKT");
+            launch(scan, {q, k, v, inv, g, beta, state, cu, raw, state, slot}, "prefill scan");
+            launch(gate, {raw, z, tens(gain.p, RAD_F32, {dim}), out}, "prefill gated RMS norm");
+        };
+        issue(whole, whole_gate, 0);
+        for (size_t i = 3; i < meta.size(); i += 3) issue(pieces, pieces_gate, i);
+        hipcheck(hipStreamSynchronize(stream), "finish split prefill");
+        compare(pieces.history, whole.history, "split convolution history");
+        const auto history = pieces.history.get();
+        for (int c = 0; c < channels; ++c)
+            for (int t = 0; t < depth; ++t)
+                check(history[c * depth + t] == projected[(rows - depth + t) * x_pitch + c],
+                      "final convolution window");
+        compare(pieces.q, whole.q, "split Q");
+        compare(pieces.k, whole.k, "split K");
+        compare(pieces.v, whole.v, "split V");
+        compare(pieces.g, whole.g, "split decay");
+        compare(pieces.beta, whole.beta, "split beta");
+        compare(pieces.inverse, whole.inverse, "split KKT");
+        compare(pieces.out, whole.out, "split scan output");
+        compare(pieces.state, whole.state, "split FP32 state");
+        compare(pieces_gate, whole_gate, "split gated output");
+        for (auto y : pieces_gate.get())
+            check(std::isfinite(rad_bf16_to_f32(y)), "unwritten or non-finite split output");
+    };
+    test(2048, 512);
+    test(2048, 128);
+    for (int tail : {63, 64, 65}) test(512 + tail, 512);
+    hipcheck(hipStreamDestroy(stream), "destroy prefill stream");
+}
+
 // Embed a/b into a wider GEMM so the reference takes the original reduction
 // (row split up to 16, then the LDS-tiled 128-column MFMA). Both keep their pitches.
 void input_gates(const KernelPlugin& plugin, int rank)
@@ -384,6 +485,7 @@ int main(int argc, char** argv)
     plugin.open_or_throw(argv[1]);
     for (int rank = 0; rank < 2; ++rank) {
         hipcheck(hipSetDevice(rank), "select GDN device");
+        prefill_pieces(plugin, rank);
         input_gates(plugin, rank);
         run(plugin, rank, 1, 1, Mode::Prefetch);
         for (int rows : {16, 17}) {
