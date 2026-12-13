@@ -5033,6 +5033,85 @@ TEST(prefill_continues_reads_no_committed_plan) {
     CHECK(!f.sch.prefill_continues());
 }
 
+/* A 256-token interval splits all of these requests. A restored prefix counts only
+ * against work at admission. A preempted request must replay its generated tokens too. */
+TEST(interleave_threshold_counts_uncached_work_at_admission_including_replay) {
+    auto run = [](int mode, int prompt, int cached, int replay, bool exact = true) {
+        Fixture f;
+        f.cfg.prefill_interleave = mode;
+        f.cfg.prefill_interleave_min_tokens = 600;
+        f.cfg.prefix_exact = exact;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(64);
+        f.sch.note_step_cost(true, 0.4);
+        f.sch.note_step_cost(false, 0.1);  // auto holds one step
+        f.submit(100, 512);
+        f.step_commit(11);
+        if (cached) {
+            f.pc.seed(cached);
+            f.pc.lin = cached;
+            f.pc.src = 3;
+        }
+        auto r = f.request(prompt, 512);
+        r->output.assign(replay, 7);
+        const uint64_t p = r->id;
+        CHECK(f.add(std::move(r)) != 0);
+        std::string shape;
+        for (int i = 0; i < 10; ++i) {
+            if (!f.sch.step()) break;
+            if (!i) {
+                CHECK_EQ(f.sch.find(p)->n_cached, cached);
+                CHECK_EQ(f.sch.prefill_continues(), !mode || prompt + replay - cached < 600);
+            }
+            shape += f.sch.plan().phase == RAD_PHASE_MIXED ? 'C' : 'D';
+            bool done = false;
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == p && e.produces_token) done = true;
+            f.commit_plain(12);
+            if (done) break;
+        }
+        return shape;
+    };
+    for (int mode : { 1, -1 }) {
+        CHECK_EQ(run(mode, 599, 0, 0), std::string("CCC"));
+        CHECK_EQ(run(mode, 600, 0, 0), std::string("CDCDC"));
+        CHECK_EQ(run(mode, 601, 0, 0), std::string("CDCDC"));
+        CHECK_EQ(run(mode, 855, 256, 0), std::string("CCC"));
+        CHECK_EQ(run(mode, 856, 256, 0), std::string("CDCDC"));
+        CHECK_EQ(run(mode, 400, 0, 200), std::string("CDCDC"));
+    }
+    CHECK_EQ(run(0, 601, 0, 0), std::string("CCC"));
+    /* Nearest also takes a tail checkpoint at 576, adding a fourth chunk. */
+    CHECK_EQ(run(1, 599, 0, 0, false), std::string("CCCC"));
+    CHECK_EQ(run(1, 600, 0, 0, false), std::string("CDCDCDC"));
+}
+
+TEST(interleave_threshold_any_eligible_unfinished_prompt_arms_the_hold) {
+    for (bool long_first : { false, true }) {
+        Fixture f;
+        f.cfg.prefill_interleave = 2;
+        f.cfg.prefill_interleave_min_tokens = 512;
+        CHECK_OK(f.start());
+        f.sch.set_stage_rows(64);
+        f.submit(100, 512);
+        f.step_commit(11);
+        f.submit(long_first ? 600 : 300, 8);
+        f.submit(long_first ? 300 : 600, 8);
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().e.size(), (size_t)3);
+        CHECK(!f.sch.prefill_continues());
+        f.commit_plain(12);
+        for (int k = 0; k < 2; ++k) {
+            REQUIRE(f.sch.step() != nullptr);
+            CHECK_EQ(f.sch.plan().phase, RAD_PHASE_DECODE);
+            f.commit_plain(12);
+        }
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.plan().phase, RAD_PHASE_MIXED);
+        CHECK_EQ(f.sch.metrics().steps_held, 2);
+    }
+}
+
 TEST(interleave_off_puts_a_chunk_in_every_step) {
     const Interleaved r = interleave_run(0, /*decoder=*/true, 8);
     CHECK_EQ(r.shape, std::string("CCCCCCCC"));

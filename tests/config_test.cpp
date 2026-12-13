@@ -582,6 +582,18 @@ TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     CHECK_EQ(parse({ "--prefill-interleave", "auto:x" }, &c), RAD_E_INVAL);
 }
 
+TEST(prefill_interleave_min_tokens_is_independent_of_hold_and_step_size) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.prefill_interleave_min_tokens, 0);
+    Config c;
+    REQUIRE_EQ(parse({ "--prefill-interleave-min-tokens", "1025" }, &c), RAD_OK);
+    CHECK_EQ(c.prefill_interleave_min_tokens, 1025);
+    CHECK_EQ(c.max_tok, d.max_tok);
+    CHECK(!c.prefill_interleave_set);
+    CHECK_EQ(parse({ "--prefill-interleave-min-tokens", "-1" }, &c), RAD_E_INVAL);
+}
+
 TEST(mixed_step_target_is_an_opt_in_soft_millisecond_target) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
@@ -673,6 +685,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
+        { "--prefill-interleave-min-tokens", { "1024" } },
         { "--mixed-step-target-ms", { "150" } },
         { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },

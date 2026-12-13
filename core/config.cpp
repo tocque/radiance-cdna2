@@ -730,6 +730,11 @@ const std::vector<ConfigOpt>& config_opts() {
                          : c.prefill_interleave < 0 ? "auto:" + std::to_string(c.prefill_interleave_share)
                                                     : std::string("off");
                 }),
+        opt_int_z("--prefill-interleave-min-tokens", "N",
+                "only arm decode-only steps for unfinished prefills with at\n"
+                "least N uncached tokens at admission, including any replay.\n"
+                "0 (default) keeps every prefill eligible",
+                &Config::prefill_interleave_min_tokens, 0, INT64_MAX, "0 (off)"),
         opt_int_z("--mixed-step-target-ms", "N",
                 "soft duration target in milliseconds for a mixed prefill/decode\n"
                 "step. The scheduler learns an aggregate prefill cap from\n"
