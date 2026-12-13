@@ -384,70 +384,173 @@ __global__ void moe_gemv_silu_bf16_kernel(const uint16_t* a, const void* weights
     if (lane == 0) y[(int64_t)slot * y_ld + col] = value;
 }
 
-/* One native BF16 MFMA tile starts every 16 rows within an expert's run. We read the
- * offsets on the GPU, so empty experts never touch their weight pointers. */
+constexpr int kMoeTileCols = 64;
+
+/* For each row, lane groups 0..3 load eight contiguous BF16s starting at
+ * K offsets 0, 16, 8, 24. Exchange the inner four values with lane ^ 16
+ * to reconstruct two native K=16 panels without permuting the dot product.
+ * All lanes participate, including the zero inputs of a partial row tile. */
+__device__ __forceinline__ void moe_load_pair(const uint16_t* src, int lane,
+                                              cdna2_bf16x4& a, cdna2_bf16x4& b)
+{
+    const bool upper = (lane & 16) != 0;
+    const int start = (upper ? 16 : 0) + ((lane & 32) ? 8 : 0);
+    uint4 v{};
+    if (src) __builtin_memcpy(&v, src + start, sizeof(v));
+    const unsigned x = __shfl_xor(upper ? v.x : v.z, 16);
+    const unsigned y = __shfl_xor(upper ? v.y : v.w, 16);
+    a = __builtin_bit_cast(cdna2_bf16x4, make_uint2(upper ? x : v.x, upper ? y : v.y));
+    b = __builtin_bit_cast(cdna2_bf16x4, make_uint2(upper ? v.z : x, upper ? v.w : y));
+}
+
+/* One Wave64 scans a batch of local experts. Their inclusive tile counts
+ * locate this wave's work in the concatenated runs, skipping empty experts
+ * even when several share the same offset. No host readback or scratch. */
+template <int Rows>
+__device__ __forceinline__ int moe_find_tile(const int32_t* offsets, unsigned experts, int slots,
+                                             int index, int& tile, int& limit)
+{
+    const int lane = threadIdx.x & (kWave - 1);
+    for (unsigned first = 0; first < experts; first += kWave) {
+        const unsigned e = min(first + lane, experts);
+        const int begin = min(max(offsets[e], 0), slots);
+        const int end = min(max(offsets[min(e + 1, experts)], 0), slots);
+        const int count = (unsigned(end - begin) + Rows - 1) / Rows;
+        int scan = count;
+#pragma unroll
+        for (int delta = 1; delta < kWave; delta *= 2) {
+            const int prev = __shfl_up(scan, delta);
+            if (lane >= delta) scan += prev;
+        }
+        const auto mask = __ballot(scan > index);
+        if (mask) {
+            const int owner = __ffsll(mask) - 1;
+            const int start = __shfl(begin, owner);
+            const int prefix = __shfl(scan - count, owner);
+            tile = start + (index - prefix) * Rows;
+            limit = __shfl(end, owner);
+            return first + owner;
+        }
+        index -= __shfl(scan, kWave - 1);
+    }
+    return -1;
+}
+
+/* A wave reuses every weight fragment across R row tiles and every input
+ * fragment across C column tiles. Accumulate each output in increasing K
+ * order, as in a single native 16x16 MFMA tile. */
+template <int R, int F>
+__device__ __forceinline__ void moe_project(const uint16_t* a, const uint16_t* w,
+                                            const int32_t* sorted, uint16_t* y,
+                                            unsigned tile, unsigned limit, unsigned col,
+                                            int n, int k, int top_k, bool sorted_input,
+                                            int64_t a_rows, int64_t a_ld, int64_t w_ld, int64_t y_ld)
+{
+    const int lane = threadIdx.x & (kWave - 1);
+    constexpr int C = kMoeTileCols / 16;
+    static_assert(F % 2 == 0);
+    const int k0 = 4 * (lane >> 4);
+    const uint16_t* ar[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const unsigned slot = tile + r * 16 + (lane & 15);
+        const int token = slot < limit ? sorted[slot] : -1;
+        const int64_t row = sorted_input ? int64_t(slot) : token / top_k;
+        ar[r] = token >= 0 && row < a_rows ? a + row * a_ld : nullptr;
+    }
+    v4float acc[R][C]{};
+    unsigned base = 0;
+    // This test is uniform across all lanes participating in the shuffle.
+    if (w && (col & ~15u) + kMoeTileCols <= unsigned(n)) {
+        const auto* wr = w + col * w_ld;
+        for (; base + 16 * F <= unsigned(k); base += 16 * F) {
+            cdna2_bf16x4 af[R][F], wf[C][F];
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+#pragma unroll
+                for (int t = 0; t < F; t += 2)
+                    moe_load_pair(wr + c * 16 * w_ld + base + 16 * t, lane, wf[c][t], wf[c][t + 1]);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int t = 0; t < F; t += 2)
+                    moe_load_pair(ar[r] ? ar[r] + base + 16 * t : nullptr, lane, af[r][t], af[r][t + 1]);
+            }
+#pragma unroll
+            for (int t = 0; t < F; ++t) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+#pragma unroll
+                    for (int c = 0; c < C; ++c)
+                        acc[r][c] = cdna2_mfma_bf16(af[r][t], wf[c][t], acc[r][c]);
+                }
+            }
+        }
+    }
+    // Also cover partial N tiles and the K tail (a multiple of eight).
+    for (; base < unsigned(k); base += 16) {
+        const unsigned j = base + k0;
+        cdna2_bf16x4 af[R]{}, wf[C]{};
+        if (j < unsigned(k)) {
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                if (ar[r]) __builtin_memcpy(&af[r], ar[r] + j, sizeof(cdna2_bf16x4));
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                if (w && col + 16 * c < unsigned(n))
+                    __builtin_memcpy(&wf[c], w + (col + 16 * c) * w_ld + j, sizeof(cdna2_bf16x4));
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int c = 0; c < C; ++c)
+                acc[r][c] = cdna2_mfma_bf16(af[r], wf[c], acc[r][c]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned row = tile + r * 16 + k0 + i;
+            if (row < limit) {
+#pragma unroll
+                for (int c = 0; c < C; ++c)
+                    if (col + 16 * c < unsigned(n))
+                        y[row * y_ld + col + 16 * c] = f32_to_bf16(acc[r][c][i]);
+            }
+        }
+    }
+}
+
+template <int R, int F>
 __global__ void moe_gemm_bf16_kernel(const uint16_t* a, const void* weights,
                                      const int32_t* sorted, const int32_t* offsets,
                                      uint16_t* y, int slots, int n, int k, int experts,
                                      int top_k, bool sorted_input, int64_t a_rows,
                                      int64_t a_ld, int64_t w_step, int64_t w_ld, int64_t y_ld)
 {
-    const int tile = blockIdx.y;
-    const int lane = threadIdx.x & (kWave - 1);
-    const int col = blockIdx.x * 64 + (threadIdx.x / kWave) * 16 + (lane & 15);
-    const int live = offsets[experts];
-    if (tile >= live) {
-        if (col < n && lane < 16) y[(int64_t)tile * y_ld + col] = 0;
+    constexpr int rows = 16 * R, cols = kMoeTileCols;
+    // The invalid suffix occupies the first tasks, disjoint from all live runs.
+    const int live = min(max(offsets[experts], 0), slots);
+    const int zeros = (unsigned(slots - live) + rows - 1) / rows;
+    const int index = int(blockIdx.y) - zeros;
+    if (index < 0) {
+        const unsigned first = live + blockIdx.y * rows;
+        for (int i = threadIdx.x; i < rows * cols; i += kWave) {
+            const unsigned row = first + i / cols;
+            const unsigned col = blockIdx.x * cols + i % cols;
+            if (row < unsigned(slots) && col < unsigned(n)) y[row * y_ld + col] = 0;
+        }
         return;
     }
-
-    const int expert = moe_expert_at(tile, offsets, experts);
-    if ((tile - offsets[expert]) % 16 != 0) return;
-    const int limit = min(min(tile + 16, offsets[expert + 1]), slots);
+    int tile, limit;
+    const int expert = moe_find_tile<rows>(offsets, experts, slots, index, tile, limit);
+    if (expert < 0) return;
     const auto* w = moe_weight_at(weights, w_step, expert);
-
-    const int slot = tile + (lane & 15);
-    const int token = slot < limit ? sorted[slot] : -1;
-    const int64_t row = sorted_input ? slot : (token < 0 ? -1 : token / top_k);
-    const bool active = row >= 0 && row < a_rows && slot < limit;
-    v4float acc{};
-    // Keep MFMA control flow uniform across the wave, even for partial output tiles.
-    // Issue independent loads together, retaining the original K order and FP32 chain.
-    constexpr int fragments = 4;
-    if (k % (16 * fragments) == 0 && (col & ~15) + 15 < n && w) {
-        const auto* ar = a + (active ? row : 0) * a_ld + 4 * (lane >> 4);
-        const auto* wr = w + col * w_ld + 4 * (lane >> 4);
-        for (int base = 0; base < k; base += 16 * fragments) {
-            cdna2_bf16x4 af[fragments]{}, wf[fragments];
-#pragma unroll
-            for (int t = 0; t < fragments; ++t)
-                __builtin_memcpy(&wf[t], wr + base + 16 * t, sizeof(wf[t]));
-            if (active) {
-#pragma unroll
-                for (int t = 0; t < fragments; ++t)
-                    __builtin_memcpy(&af[t], ar + base + 16 * t, sizeof(af[t]));
-            }
-#pragma unroll
-            for (int t = 0; t < fragments; ++t)
-                acc = cdna2_mfma_bf16(af[t], wf[t], acc);
-        }
-    } else {
-        for (int base = 0; base < k; base += 16) {
-            const int j = base + 4 * (lane >> 4);
-            cdna2_bf16x4 af{}, wf{};
-            if (j < k) {  // K is a multiple of eight, so valid fragments have four elements.
-                if (active) __builtin_memcpy(&af, a + row * a_ld + j, sizeof(af));
-                if (col < n && w) __builtin_memcpy(&wf, w + col * w_ld + j, sizeof(wf));
-            }
-            acc = cdna2_mfma_bf16(af, wf, acc);
-        }
-    }
-    if (col < n) {
-        for (int i = 0; i < 4; ++i) {
-            const int dst = tile + 4 * (lane >> 4) + i;
-            if (dst < limit) y[(int64_t)dst * y_ld + col] = f32_to_bf16(acc[i]);
-        }
-    }
+    const unsigned col = blockIdx.x * cols + (threadIdx.x & 15);
+    moe_project<R, F>(a, w, sorted, y, tile, limit, col, n, k, top_k, sorted_input,
+                      a_rows, a_ld, w_ld, y_ld);
 }
 #endif
 
@@ -1175,9 +1278,23 @@ static int cdna_moe_gemm_bf16(const RadArgs* a, RadStream s)
                              src, w->data, indices, ranges, dst, (int)n, (int)k, (int)experts, (int)top_k,
                              sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
         } else {
-            CDNA_KLAUNCH(moe_gemm_bf16_kernel, dim3((n + 63) / 64, slots), dim3(4 * kWave), (hipStream_t)s,
-                         src, w->data, indices, ranges, dst, (int)slots, (int)n, (int)k, (int)experts,
-                         (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+            // The slot budget is known when capturing the graph. For sparse
+            // routes, favor the native row tile and prefetch more K panels.
+            // Larger runs benefit from sharing each weight across three tiles.
+            const auto launch = [&](auto tiles) {
+                constexpr int R = decltype(tiles)::value;
+                constexpr int F = R == 1 ? 4 : 2;
+                constexpr int tile_rows = R * 16;
+                // Rounding each expert and the invalid suffix separately adds at most
+                // one tile per expert over rounding the full slot array once.
+                const int64_t bound = (slots + tile_rows - 1) / tile_rows + experts;
+                const dim3 grid((n + kMoeTileCols - 1) / kMoeTileCols, slots < bound ? slots : bound);
+                CDNA_KLAUNCH(CDNA_KNAME(moe_gemm_bf16_kernel<R, F>), grid, dim3(kWave), (hipStream_t)s,
+                             src, w->data, indices, ranges, dst, (int)slots, (int)n, (int)k, (int)experts,
+                             (int)top_k, sorted_input, rows, a_ld, w->stride[0], w->stride[1], y_ld);
+            };
+            if (slots <= 16 * experts) launch(std::integral_constant<int, 1>{});
+            else launch(std::integral_constant<int, 3>{});
         }
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);

@@ -147,8 +147,28 @@ K=512, a half wave computes four adjacent columns when N is divisible by 32
 and the packed grid has at least 448 blocks. Smaller grids use one column
 per half wave. On the eligible top-8 path, `moe-silu` fuses gate/up with
 SwiGLU through M57, retaining both BF16 rounding points. Down switches to
-MFMA at M17 and gate/up at M58. Full 16-column MFMA tiles with K divisible
-by 64 load four fragments together in the original accumulation order.
+MFMA at M17 and gate/up at M58.
+
+Each routed BF16 MFMA wave projects 64 columns for one expert. A wave
+scans the GPU offsets to find its tile in the concatenation of expert
+runs. Empty runs contribute no tiles. Separate blocks in the same launch
+zero the unused suffix, while rows before the first offset are left intact.
+This also works when graph replay changes the number of live routes.
+
+With at most 16 allocated slots per local expert on average, a wave takes
+16 rows and loads four consecutive K fragments at a time. Above that
+budget it reuses weights across 48 rows and loads two K fragments at a
+time. The budget uses the slot capacity before filtering by rank. With
+top-8 and 128 local experts the two grids meet between M256 and M257.
+Both handle partially filled experts. Lane pairs exchange halves of
+16-byte loads to preserve the original K order of the 16×16×16 MFMA
+instructions. Partial column tiles and the remaining K fragments use
+masked loads. The weight layout and the K multiple of eight are unchanged.
+
+The device test's `--moe-prefill-check` mode exercises both local rank
+ranges with changing routes at M513 and M2048. It also compares dense
+projection samples against independent FP64 dots. Run it with the
+`gemm,moe,router` variants and the default row limits.
 
 At M1–4 the default TP2 gather can feed the reduction and HC write directly.
 Standalone gather builds its inverse map in shared memory for up to 128 rows,
