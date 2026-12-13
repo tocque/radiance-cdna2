@@ -2899,6 +2899,123 @@ TEST(qsa_without_a_stream_the_selection_is_never_resolved) {
     CHECK_EQ(attn, selects);
 }
 
+/* The BF16 sparse prefill presents one selected table per query. Coalescing launches
+ * must advance all four slices together and keep the split-KV tail in its own launch. */
+TEST(qwen4exp_cdna2_qsa_tp2_batches_sparse_rows_and_preserves_the_short_tail) {
+    struct EnvGuard {
+        const char* name = "RADIANCE_CDNA2_QSA_BATCH";
+        bool had = std::getenv(name) != nullptr;
+        std::string value = had ? std::getenv(name) : "";
+        ~EnvGuard() {
+            if (had) ::setenv(name, value.c_str(), 1);
+            else ::unsetenv(name);
+        }
+    } env;
+    const auto meta = qwen4_moe_35b_a3b_meta();
+    enum Mode { Default, Enabled, Disabled, OtherPlugin, Int8KV };
+    for (int rank : {0, 1}) {
+        for (Mode mode : {Default, Enabled, Disabled, OtherPlugin, Int8KV}) {
+            if (mode == Default) REQUIRE_EQ(::unsetenv(env.name), 0);
+            else REQUIRE_EQ(::setenv(env.name, mode == Disabled ? "0" : "1", 1), 0);
+            RadBuilder b;
+            b.kv_block = 4;
+            b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+            if (mode == OtherPlugin) b.undeclared.insert("cdna2_weight_prefetch");
+            auto build = qwen4exp_ctx(rank, 2, 2048, 32, 0, 32768);
+            build.kv_dtype = mode == Int8KV ? RAD_I8 : RAD_BF16;
+            REQUIRE_OK(qwen4exp_fp8::declare(&b, &meta, &build));
+            const auto& m = qwen4exp_fp8::g_model[rank];
+            REQUIRE(m.layers.size() == 4 && m.layers[3].full);
+            const auto& a = m.layers[3].attn;
+            REQUIRE_EQ(a.g.n_head_kv, 1);
+            const bool batch = mode == Default || mode == Enabled;
+            CHECK_EQ(a.qsa_batch_rows, batch ? 2048 : 256);
+            CHECK_EQ(pint(b.op_of(a.op_attn), "max_seqs"), a.qsa_batch_rows);
+            if (mode == Default) {
+                // The scheduler can size a smaller arena without changing fixed parameters.
+                RadBuilder probe;
+                probe.kv_block = b.kv_block;
+                probe.encs = b.encs;
+                auto small = build;
+                small.shape_probe = 1;
+                small.max_tok = 128;
+                REQUIRE_OK(qwen4exp_fp8::declare(&probe, &meta, &small));
+                REQUIRE(probe.op_of(a.op_attn) != nullptr);
+                CHECK_EQ(pint(probe.op_of(a.op_attn), "max_seqs"), 2048);
+                CHECK_EQ(a.g.max_tok, 2048);
+
+                /* Probe the grid limit without materializing a 64K step. The next launch
+                 * must start at an original slice boundary even when the cap does not. */
+                rad::arch::AttnGatedQ wide{};
+                wide.g = a.g;
+                wide.qsa_sel = a.qsa_sel;
+                wide.qsa_sequ = a.qsa_sequ;
+                wide.qsa_max_tok = 65536;
+                wide.qsa_set_batch(&b);
+                CHECK_EQ(wide.qsa_batch_rows, 65535);
+                CHECK_EQ(wide.qsa_launch_rows(65536, false), 65280);
+                wide.g.max_seqs = 320;
+                wide.g.n_head_kv = 2;
+                CHECK_EQ(wide.qsa_launch_rows(759, false), 640);
+                CHECK_EQ(wide.qsa_launch_rows(760, false), 760);
+                wide.g.act_dtype = RAD_F32;
+                wide.qsa_set_batch(&b);
+                CHECK_EQ(wide.qsa_batch_rows, 320);
+            }
+            auto check = [&](const std::vector<int>& decode, const std::vector<int>& prefill,
+                             std::vector<int> expected, bool stream = false) {
+                auto k = kit(b, decode, prefill, 4096);
+                const int pitch = (k->b.max_ctx_len + 3) / 4;
+                k->table.resize(k->b.n_seq * pitch);
+                for (size_t i = 0; i < k->table.size(); ++i) k->table[i] = (int32_t)i;
+                for (auto& group : k->kv) {
+                    group.block_table = k->table.data();
+                    group.block_table_pitch = group.max_blocks = pitch;
+                }
+                StreamRig rig;
+                if (stream) {
+                    const auto geom = require_resolve_geom(b);
+                    attach_stream(b, *k, rig, geom.blocks, geom.bbytes);
+                }
+                const auto ctx = step_qwen4exp(b, &k->b, rank, 2, true);
+                CHECK_EQ(count_issued_op(b, ctx, "qsa_select"), 1);
+                CHECK_EQ(count_issued_op(b, ctx, "kv_resolve"), stream ? (int)expected.size() : 0);
+                size_t launch = 0;
+                int64_t off = 0;
+                for (const auto& i : ctx.issues) {
+                    if (i.op != a.op_attn) continue;
+                    REQUIRE(launch < expected.size() && i.opd.size() == 8);
+                    CHECK_EQ(i.n, 1);
+                    const int rows = expected[launch++];
+                    auto slice = [&](int index, rad_buf h, int64_t width) {
+                        const auto& x = i.opd[index];
+                        CHECK_EQ(x.kind, RAD_OPK_BUF);
+                        CHECK_EQ(x.handle, h);
+                        CHECK_EQ(x.offset, off * width);
+                        CHECK_EQ(x.rows, rows);
+                    };
+                    slice(0, a.w.q, a.g.q_dim());
+                    slice(2, m.qsaw.sel, m.qsacfg.topk + 1);
+                    slice(3, m.qsaw.sequ, 1);
+                    slice(7, a.w.attn.x, a.g.q_dim());
+                    off += rows;
+                }
+                CHECK_EQ(launch, expected.size());
+                CHECK_EQ(off, k->b.n_tok);
+            };
+            if (batch) {
+                check({}, {2048}, {2048});
+                check({}, {751}, {512, 239});
+                check({}, {752}, {752});
+                check({1}, {255, 257}, {512, 1});
+                check({}, {513}, {256, 256, 1}, true);
+            } else {
+                check({}, {513}, {256, 256, 1});
+            }
+        }
+    }
+}
+
 /* At or below the exactness bound nothing reads the selection, so the indexer issues none of its
  * query side (docs/QSA.md, "Below the bound"; AttnGatedQ::qsa_use, QsaIndexer::step): a step of
  * several rows a sequence -- a chain verify -- attends densely over the block table, and a step of
@@ -13380,13 +13497,14 @@ TEST(flashnext_a_suffix_step_issues_the_heads_ops_over_eight_rows_and_lints_clea
 
 /* Sparse attention issues one row per query, chunked by the split-KV scratch it declared, never
  * by `max_seqs`: with four sequences allowed, a 1024-token chunk after a long history is one
- * launch of the gated form, or four of 256 rows where only the plain form resolves. Rows of four
- * would be 256 launches a layer. */
+ * launch of the gated form, or four of 256 rows for plain attention on a backend with
+ * proportional scratch. CDNA2 also combines the plain BF16 launches. */
 TEST(flashnext_sparse_attention_chunks_by_its_scratch_not_by_max_seqs) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
-    for (int gated = 0; gated < 2; ++gated) {
+    for (bool cdna2 : {false, true}) for (bool gated : {false, true}) {
         RadBuilder b;
+        if (!cdna2) b.undeclared.insert("cdna2_weight_prefetch");
         if (!gated) b.refuse.insert("attn_paged_gate_quant");
         RadBuildCtx ctx = q4_ctx(0, 1, 4);
         REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
@@ -13395,10 +13513,10 @@ TEST(flashnext_sparse_attention_chunks_by_its_scratch_not_by_max_seqs) {
         CHECK_PASSES(b, v);
         const auto at = issues_of(b, *v[0], gated ? "attn_paged_gate_quant" : "attn_paged");
         /* Two full-attention layers. */
-        REQUIRE_EQ(at.size(), (size_t)(gated ? 2 : 2 * 4));
+        REQUIRE_EQ(at.size(), (size_t)(gated || cdna2 ? 2 : 2 * 4));
         for (const RecIssue* i : at) {
             CHECK_EQ(i->n, 1);                               /* q_len 1: a row is a query */
-            CHECK_EQ(i->opd[0].rows, gated ? 1024 : 256);    /* queries in this launch */
+            CHECK_EQ(i->opd[0].rows, gated || cdna2 ? 1024 : 256);    /* queries in this launch */
             CHECK_EQ(i->opd[2].rows, i->opd[0].rows);        /* one selection row a query */
         }
     }
@@ -14966,10 +15084,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0xb01bf2d6ffb7bee0ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x44f481840ae5cdf8ull);
+            qwen4exp_fp8::step, 3, {}, 0x03e0ea9e7e55416bull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0x13f3fb8f62020969ull);
+            nullptr, 3, {}, 0x9acc09d7fcb8127aull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14981,7 +15099,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x44f481840ae5cdf8ull);
+            qwen4exp_fp8::step, 3, {}, 0x03e0ea9e7e55416bull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -16391,12 +16509,13 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * the router's weight read and each read's verify-height twin; in the steps, k and v in
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
-         * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x960dbeb8a72868ebull, 0x844623be7294f22cull },
-        { "qwen4exp_fp8", 2, 0, 0x7e0c6df8f709f07dull, 0x6893e516be7d8371ull },
-        { "qwen4exp_fp8", 2, 1, 0x47343fa080c78022ull, 0x011d391f6dc732e7ull },
-        { "qwen4exp_fp8", 4, 0, 0x4b4a05b97c2ca853ull, 0x75e32f9ebcf8cee1ull },
-        { "qwen4exp_fp8", 4, 3, 0x0c1db26e9f81c38dull, 0x6476ceedb0449871ull },
+         * the bound, issue everything a layer in declared order. With all ops declared,
+         * CDNA2 batches adjacent BF16 QSA slices and declares their full row bound. */
+        { "qwen4exp_fp8", 1, 0, 0x88860ddccfad920cull, 0xec26d2f6f86a2f83ull },
+        { "qwen4exp_fp8", 2, 0, 0xc544f4d58b247102ull, 0x79d669ef3ee33866ull },
+        { "qwen4exp_fp8", 2, 1, 0xfc1869be6f1297cdull, 0x698994ed0104d7b0ull },
+        { "qwen4exp_fp8", 4, 0, 0x9451096146109920ull, 0xcafe6ea55d22c182ull },
+        { "qwen4exp_fp8", 4, 3, 0x17d82c3c5b1a8dceull, 0xce1071e19a66cd02ull },
         { "qwen35_fp8", 1, 0, 0xaa85edba3a85ed66ull, 0x2fe775238325f669ull },
         { "qwen35_fp8", 2, 1, 0x14ca72d54e353a13ull, 0x407a8a27c183611aull },
         { "qwen35moe_fp8", 1, 0, 0x99769ce4fec03616ull, 0xd912943510511e3full },

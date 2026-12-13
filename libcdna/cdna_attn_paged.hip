@@ -15,6 +15,9 @@
 #include <math.h>
 #include <stdint.h>
 #include <type_traits>
+#include <utility>
+#include <cstdlib>
+#include <cstring>
 
 #include "cdna_plugin.h"
 #include "cdna_common.h"
@@ -76,6 +79,34 @@ __device__ __forceinline__ float subwave_sum32(float v)
     return cdna_xor_sum<32>(v);
 }
 
+/* Reduce-scatter for a 16-key tile. After XOR 16, both halves of the
+ * subwave hold the same partial sums. At each remaining XOR distance D,
+ * send the partner the D scores it will keep and add the D it sends back.
+ * Lane L finishes key L % 16 in exactly the subwave_sum32 order. */
+template <int D>
+__device__ __forceinline__ void scatter_dots(float* scores, int lane)
+{
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        const float peer = cdna_xor_lane<D>((lane & D) ? scores[i] : scores[i + D]);
+        scores[i] = ((lane & D) ? scores[i + D] : scores[i]) + peer;
+    }
+    if constexpr (D > 1) scatter_dots<D / 2>(scores, lane);
+}
+
+/* Broadcast one probability per lane in each aligned 16-lane group. The
+ * DS_SWIZZLE bit mask maps the source lane to (lane & 16) | I within 32.
+ * Both the probability sum and the V update still visit keys in order. */
+template <int... I>
+__device__ __forceinline__ void broadcast_probs(float* scores, float p,
+                                               std::integer_sequence<int, I...>)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    ((scores[I] = __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(p),
+                                                               16 | (I << 5)))), ...);
+#endif
+}
+
 /* Physical pages of PB keys (16, or the 4-key QSA block of Qwen4), read in logical tiles of
  * kBlockSize keys: tile `bi` covers keys [16 bi, 16 bi + 16). `tile_keys` cuts a tile's key count
  * at its first absent page (a negative id), `key_off` is key `t` of tile `bi`'s element offset. At
@@ -123,7 +154,7 @@ __device__ __forceinline__ long long key_off(const int32_t* bt_row, int bi, int 
  * KV head share one read; at GQA 16 two blocks share it 8-way; at GQA 2 (the sliding layers) up to
  * four tokens of two heads; and at prefill eight rows of the same sequence.
  */
-template <int HD, int GQA, int KV_KIND, int PB> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
+template <int HD, int GQA, int KV_KIND, int PB, bool Single> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
 __device__ __forceinline__ void
 attn_paged_body(const uint16_t* __restrict__ q,
                   const void* __restrict__ kv_cache,
@@ -165,7 +196,7 @@ attn_paged_body(const uint16_t* __restrict__ q,
     if (q_seq_len <= 0) return;
 
     const int total_qg = q_seq_len * GQA;
-    const int qg_base  = (int)blockIdx.y * kSubWaves;
+    const int qg_base  = Single && GQA <= kSubWaves ? 0 : (int)blockIdx.y * kSubWaves;
     if (qg_base >= total_qg) return;
 
     const int kv_len = seqused[seq_id];
@@ -279,36 +310,50 @@ attn_paged_body(const uint16_t* __restrict__ q,
                 }
                 sc[t] = dot;
             }
-#pragma unroll
-            for (int t = 0; t < kBlockSize; ++t) {
-                sc[t] = subwave_sum32(sc[t]);
-                if constexpr (Native) sc[t] *= sm_scale;
-            }
             float m_pg = -INFINITY;
+            if constexpr (Single) {
+                static_assert(kBlockSize == 16 && Native);
 #pragma unroll
-            for (int t = 0; t < kBlockSize; ++t) {
-                const int k_pos = k_base + t;
-                /* Mask checks:
-                 *   - causal: k_pos <= q_pos
-                 *   - window > 0 (behind): q_pos - k_pos < window
-                 *   - window > 0 && !causal && !ahead (two-sided window): |q_pos - k_pos| < window
-                 */
-                bool ok = t < n_keys;
-                if (causal && k_pos > q_pos) ok = false;
-                if (window > 0) {
-                    if (q_pos - k_pos >= window) ok = false;
-                    if (!causal && !ahead && (k_pos - q_pos >= window)) ok = false;
+                for (int t = 0; t < kBlockSize; ++t) sc[t] += cdna_xor_lane<16>(sc[t]);
+                scatter_dots<8>(sc, hlane);
+                sc[0] = (hlane & 15) < n_keys ? sc[0] * sm_scale : -INFINITY;
+                m_pg = cdna_xor_max<16>(sc[0]);
+            } else {
+#pragma unroll
+                for (int t = 0; t < kBlockSize; ++t) {
+                    sc[t] = subwave_sum32(sc[t]);
+                    if constexpr (Native) sc[t] *= sm_scale;
                 }
-                sc[t] = ok ? sc[t] : -INFINITY;
-                m_pg = fmaxf(m_pg, sc[t]);
+#pragma unroll
+                for (int t = 0; t < kBlockSize; ++t) {
+                    const int k_pos = k_base + t;
+                    /* Mask checks:
+                     *   - causal: k_pos <= q_pos
+                     *   - window > 0 (behind): q_pos - k_pos < window
+                     *   - window > 0 && !causal && !ahead (two-sided window): |q_pos - k_pos| < window
+                     */
+                    bool ok = t < n_keys;
+                    if (causal && k_pos > q_pos) ok = false;
+                    if (window > 0) {
+                        if (q_pos - k_pos >= window) ok = false;
+                        if (!causal && !ahead && (k_pos - q_pos >= window)) ok = false;
+                    }
+                    sc[t] = ok ? sc[t] : -INFINITY;
+                    m_pg = fmaxf(m_pg, sc[t]);
+                }
             }
             if (m_pg > -INFINITY) {
                 const float m_new = fmaxf(m_i, m_pg);
                 const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                if constexpr (Single) {
+                    const float p = sc[0] == -INFINITY ? 0.0f : expf(sc[0] - m_new);
+                    broadcast_probs(sc, p, std::make_integer_sequence<int, kBlockSize>{});
+                }
                 float psum = 0.0f;
 #pragma unroll
                 for (int t = 0; t < kBlockSize; ++t) {
-                    sc[t] = (sc[t] == -INFINITY) ? 0.0f : expf(sc[t] - m_new);
+                    if constexpr (!Single)
+                        sc[t] = (sc[t] == -INFINITY) ? 0.0f : expf(sc[t] - m_new);
                     psum += sc[t];
                 }
                 l_i = l_i * alpha + psum;
@@ -395,13 +440,33 @@ attn_paged_body(const uint16_t* __restrict__ q,
         const int first = tid / packs * rows, p = tid % packs;
         for (int bi = blk_lo; bi < blk_hi; ++bi) {
             const int k_base = bi * kBlockSize;
-            const int n_keys = tile_keys<PB>(bt_row, bi,
-                                             (kv_cap - k_base < kBlockSize) ? (kv_cap - k_base) : kBlockSize);
-            if (n_keys <= 0) continue;
-            // The rows of a thread share a physical page, even for four-token pages.
+            int n_keys = min(kv_cap - k_base, (int)kBlockSize);
             long long base = 0;
-            if (first < n_keys)
-                base = key_off<PB>(bt_row, bi, first, kv_nb0, kv_nb2) + (long long)h_kv * kv_nb1;
+            if constexpr (Single && PB == 4) {
+                /* Fetch all four page IDs together on complete tiles. A table
+                 * can end mid-tile, and the first missing page ends this tile.
+                 * Each thread's rows stay within one physical page. */
+                const auto* ids = bt_row + bi * 4;
+                int4 id{};
+                if (n_keys > 12) {
+                    __builtin_memcpy(&id, ids, sizeof(id));
+                } else {
+                    id.x = ids[0];
+                    if (n_keys > 4) id.y = ids[1];
+                    if (n_keys > 8) id.z = ids[2];
+                }
+                if (id.w < 0) n_keys = 12;
+                if (id.z < 0) n_keys = 8;
+                if (id.y < 0) n_keys = 4;
+                if (id.x < 0) n_keys = 0;
+                const int page = first < 8 ? (first < 4 ? id.x : id.y) : (first < 12 ? id.z : id.w);
+                base = (long long)page * kv_nb0 + (first % PB) * kv_nb2;
+            } else {
+                n_keys = tile_keys<PB>(bt_row, bi, n_keys);
+                if (first < n_keys) base = key_off<PB>(bt_row, bi, first, kv_nb0, kv_nb2);
+            }
+            if (n_keys <= 0) continue;
+            base += (long long)h_kv * kv_nb1;
 #pragma unroll
             for (int j = 0; j < rows; ++j) {
                 const int t = first + j;
@@ -500,7 +565,7 @@ attn_paged_body(const uint16_t* __restrict__ q,
 
 /* The body can return for an empty sequence, split or subwave. Every launched block still
  * reaches the chained completion, even when the body has nothing to write. */
-template <int HD, int GQA, int KV_KIND, int PB = kBlockSize, typename Chain = void>
+template <int HD, int GQA, int KV_KIND, int PB = kBlockSize, typename Chain = void, bool Single = false>
 __global__ void __launch_bounds__(kNThreads)
 #ifdef RAD_CDNA2
 // Without head sharing, the 256-wide BF16 kernel needs three resident waves
@@ -525,11 +590,13 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
 #ifdef RAD_CDNA2
     if constexpr (std::is_same_v<Chain, r4dchain>) gen_chain_wait();
 #endif
-    attn_paged_body<HD, GQA, KV_KIND, PB>(q, kv_cache, block_table, seqused, k_descale, v_descale,
-                                        cu_seqlens, out, partial_o, partial_lse, num_seqs,
-                                        q_len_param, n_head_kv, max_blocks_per_seq, q_row_stride,
-                                        o_row_stride, kv_nb0, kv_nb1, kv_nb2, sm_scale, causal,
-                                        window, ahead, num_splits, des_per);
+    /* One query per sequence, no window: the last query sees exactly the
+     * seqused prefix, still clamped to the width of its own table. */
+    attn_paged_body<HD, GQA, KV_KIND, PB, Single>(
+        q, kv_cache, block_table, seqused, k_descale, v_descale, Single ? nullptr : cu_seqlens,
+        out, partial_o, partial_lse, num_seqs, Single ? 1 : q_len_param, n_head_kv,
+        max_blocks_per_seq, q_row_stride, o_row_stride, kv_nb0, kv_nb1, kv_nb2, sm_scale,
+        Single ? 0 : causal, Single ? 0 : window, ahead, num_splits, des_per);
 #ifdef RAD_CDNA2
     if constexpr (std::is_same_v<Chain, r4dchain>) gen_chain_done();
 #endif
@@ -1077,9 +1144,11 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     auto launch_dec = [&](auto pbc) {
         constexpr int PBV = decltype(pbc)::value;
         if (kv_kind == 0) {
-            auto launch_bf16 = [&](auto tag) {
+            auto launch_bf16 = [&](auto tag, auto single) {
                 using Chain = decltype(tag);
-                CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV, Chain>)), grid, block, s,
+                constexpr bool one = decltype(single)::value;
+                CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV, Chain, one>)),
+                             grid, block, s,
                              (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
                              (const int32_t*)cdna_p(Seq), nullptr, nullptr,
                              CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
@@ -1090,12 +1159,20 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
 #ifdef RAD_CDNA2
             if constexpr (chain_geometry) {
                 if (chained) {
-                    launch_bf16(r4dchain{});
+                    launch_bf16(r4dchain{}, std::false_type{});
                     return;
                 }
             }
+            static const bool single_query = [] {
+                const char* v = std::getenv("RADIANCE_CDNA2_ATTN_SINGLE_QUERY");
+                return !v || std::strcmp(v, "0") != 0;
+            }();
+            if (single_query && !CU && q_len_param == 1 && window == 0) {
+                launch_bf16(std::false_type{}, std::true_type{});
+                return;
+            }
 #endif
-            launch_bf16(std::false_type{});
+            launch_bf16(std::false_type{}, std::false_type{});
         } else if (kv_kind == 1)
             CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 1, PBV>)), grid, block, s,
                          (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),

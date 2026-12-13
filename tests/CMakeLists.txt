@@ -707,6 +707,11 @@ foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test 
     add_dependencies(${t} libref)
   endif()
 endforeach()
+# The all-ops graph fingerprints cover the CDNA2 default. The QSA test
+# exercises both override values and an unset environment separately.
+if(TEST arch_test)
+  set_property(TEST arch_test APPEND PROPERTY ENVIRONMENT RADIANCE_CDNA2_QSA_BATCH=1)
+endif()
 # glm5next_test also loads plugin/glm's glm.so when it is configured, for its schemas and its
 # machine check.
 if(TARGET glm AND TARGET glm5next_test)
@@ -911,6 +916,7 @@ if(RAD_HIP_FOUND AND TARGET libcdna2)
            COMMAND cdna2_qsa_device_test $<TARGET_FILE:libcdna2> $<TARGET_FILE:libref> --wpt)
   # Keep gemm_nt_bf16_tiled as the reference at M > 16 even in a tuning shell.
   set(RAD_TEST_QSA_ENV ${RAD_TEST_CARD_ENV} RADIANCE_CDNA2_QSA_WPT=1 RADIANCE_CDNA2_ATTN_KV=1
+                       RADIANCE_CDNA2_ATTN_SINGLE_QUERY=1
                        RADIANCE_CDNA2_ROWSPLIT_MAX_ROWS=0 RADIANCE_CDNA2_SKINNY_MAX_ROWS=0)
   set_tests_properties(cdna2_qsa_device_test_card PROPERTIES
     LABELS gpu

@@ -204,14 +204,33 @@ bounded by its own position, `n = min(nc[seq], (pos + 1) / ratio)` (at decode, `
 
 The attention is issued **one row per query**: `attn_paged` indexes its block table and length by
 row, so `T` queries issued as `T` rows of `q_len` 1, each with its own `sel` and `seqused`, is
-per-query sparse attention. Launches are chunked at `max(max_seqs, 256)` rows (the gated form takes
-the whole step), because the decode kernel's split-KV scratch is sized at declare from `max_seqs`
-and `q_len`.
+per-query sparse attention. The usual launch width is `max(max_seqs, 256)` rows because the decode
+kernel sizes split-KV scratch at declare from `max_seqs` and `q_len`. The gated form takes the
+whole step. CDNA2 can also combine BF16 launches as described below.
 
 **The partial page is decided by position.** At decode `bt[nc] == -1` on a block boundary, since
 nothing is allocated past the sequence, so `bt[n] >= 0` would work there. Mid-chunk, the same
 query finds a later token's live page in `bt[n]`, which `seqused` would then cover. The partial
 page is appended only when `(pos + 1) % ratio != 0`.
+
+## CDNA2 BF16 sparse attention
+
+Two independent changes apply to Qwen4 BF16 on MI250. Set the environment before model load.
+Set both switches to zero to recover the previous scheduling and kernel.
+
+* `RADIANCE_CDNA2_QSA_BATCH=0` keeps the usual launch width. By default the architecture combines
+  adjacent slices of a resident selection up to the step limit and the 65535-row grid.z limit.
+  CDNA2 caps the scratch request at 16 MiB. A 2048-row chunk at a width of 256 therefore uses one
+  launch per layer instead of eight. The query, page table, visible length and output advance
+  together. A final partial slice stays separate if its row count times the local KV head count
+  is below the 240-workgroup threshold in `choose_splits`. This preserves split-KV rounding.
+  Streaming retains the original slices so that each resolve keeps its ring slots through attention.
+* `RADIANCE_CDNA2_ATTN_SINGLE_QUERY=0` restores the general paged kernel. By default a BF16 row
+  with one query, no cumulative query offsets and no sliding window can read exactly its visible
+  prefix, capped at its own table width. This also applies to plain decode. Each group of 16 lanes
+  computes the exponentials of the 16 scores in parallel. Broadcasting the results within that
+  group preserves key order in both the probability sum and the value accumulation. The chained
+  kernel, variable-length dense prefill and quantized KV paths keep their existing dispatch.
 
 ## The sparse launch at a prefill chunk
 

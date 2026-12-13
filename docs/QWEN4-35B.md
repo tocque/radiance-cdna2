@@ -309,6 +309,8 @@ alternate paths for benchmarking BF16 serving on a same-MI250 TP2 pair.
 | `GDN_INPUT_AB_MAX_ROWS`, `GDN_DIRECT_MAX_ROWS` | Bound the fused QKVZ and a/b projection and the direct convolution and recurrence path independently. |
 | `GDN_AB_MAX_ROWS` | Bound the standalone BF16 a/b specialization for N=32 and K=2048. The default is 6656 rows. Set to 0 for the original GEMM dispatch. |
 | `ATTN_KV=0` | Disable the joint K/V launch. The two canonical GEMMs again follow the shared skinny and row-split settings. |
+| `QSA_BATCH=0` | Keep the original sparse BF16 launch width. See [CDNA2 BF16 sparse attention](QSA.md#cdna2-bf16-sparse-attention). |
+| `ATTN_SINGLE_QUERY=0` | Use the general paged attention kernel for single-query BF16 rows, including sparse prefill and plain decode. |
 | `QSA_WPT=0` | Issue the QSA work list, block keys and tail updates separately. See [QSA](QSA.md). |
 | `ATTN_KV_FIRST_MAX_ROWS`, `QSA_DEFER_MAX_ROWS`, `QK_FUSE_MAX_ROWS` | Set the KV-first, deferred QSA key, and fused QK/RoPE row bounds. |
 | `MOE_SILU_MAX_ROWS`, `MOE_GEMV_MAX_ROWS` | Select the upper bounds of fused gate/up plus SwiGLU and ordinary routed GEMV independently. |
